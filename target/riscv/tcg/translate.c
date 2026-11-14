@@ -30,6 +30,7 @@
 #include "semihosting/semihost.h"
 #ifndef CONFIG_USER_ONLY
 #include "checkpoint/checkpoint.h"
+extern NEMUState *local_nemu_state;
 #endif
 
 #include "internals.h"
@@ -1438,6 +1439,15 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     CPURISCVState *env = cpu_env(cpu);
+
+#ifndef CONFIG_USER_ONLY
+    if (local_nemu_state &&
+        local_nemu_state->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+        /* Publish the precise next PC before pausing either hart. */
+        gen_update_pc(ctx, 0);
+        checkpoint_gen_looppoint_callback();
+    }
+#endif
 
     decode_opc(env, ctx);
     ctx->base.pc_next += ctx->cur_insn_len;

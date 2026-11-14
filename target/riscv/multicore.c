@@ -1,6 +1,7 @@
 #ifndef CONFIG_USER_ONLY
 #include "qemu/osdep.h"
 #include "checkpoint/checkpoint.h"
+#include "checkpoint/looppoint-core.h"
 #include "cpu_bits.h"
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
@@ -23,10 +24,12 @@
 #include "system/cpu-timers.h"
 #include "system/physmem.h"
 #include "system/runstate.h"
+#include "system/tcg.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <inttypes.h>
 
 static uint64_t global_mtime = 0;
 gint simpoint_checkpoint_exit = 0;
@@ -247,6 +250,10 @@ static inline int sync_multicore(NEMUState *ns, uint64_t icount, int cpu_idx, in
         return WAIT;
     }
 
+    if (ns->nemu_args.checkpoint_mode == LoopPointCheckpointing &&
+        g_atomic_int_get(&ns->looppoint_pending) >= 0) {
+        return WAIT;
+    }
     if ((icount - ns->sync_info.kernel_insns[cpu_idx]) >= ns->cpt_func.get_sync_limit_instructions(ns, cpu_idx)) {
         return WAIT;
     }
@@ -322,6 +329,164 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
     check_exit(icount);
 }
 
+void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
+                                     uint64_t pending_pc)
+{
+    GHashTableIter iter;
+    gpointer key, value;
+    GString *json;
+    g_autofree char *path = NULL;
+
+    if (!ns || !checkpoint_path || !ns->looppoint_pc_counts) {
+        if (ns) {
+            ns->looppoint_error = g_strdup("marker snapshot is missing state or path");
+        }
+        set_simpoint_checkpoint_exit();
+        return;
+    }
+    json = g_string_new("{\"pc_counts\":{");
+    g_mutex_lock(&ns->looppoint_lock);
+    bool first = true;
+    g_hash_table_iter_init(&iter, ns->looppoint_pc_counts);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        uint64_t pc = *(uint64_t *)key;
+        uint64_t count = *(uint64_t *)value;
+        /* The checkpoint is taken at the target PC before its instruction. */
+        if (pc == pending_pc && count > 0) {
+            count--;
+        }
+        g_string_append_printf(json, "%s\"0x%" PRIx64 "\":%" PRIu64,
+                               first ? "" : ",", pc, count);
+        first = false;
+    }
+    g_mutex_unlock(&ns->looppoint_lock);
+    g_string_append(json, "}}\n");
+    path = g_strconcat(checkpoint_path, ".markers.json", NULL);
+    if (!g_file_set_contents(path, json->str, json->len, NULL)) {
+        ns->looppoint_error = g_strdup_printf(
+            "failed to write marker snapshot %s", path);
+        set_simpoint_checkpoint_exit();
+    }
+    g_string_free(json, true);
+}
+
+void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
+                                  int cpu_idx, uint64_t icount)
+{
+    gint pending;
+    int my_gen, arrived;
+    bool target_missed = false;
+
+    if (ns->nemu_args.checkpoint_mode != LoopPointCheckpointing ||
+        cpu_idx < 0 || cpu_idx >= ns->sync_info.cpus ||
+        g_atomic_int_get(&ns->sync_info.online[cpu_idx]) == 0 ||
+        ns->looppoint_next >= ns->looppoint_targets->len) {
+        return;
+    }
+
+    g_mutex_lock(&ns->looppoint_lock);
+    if (g_atomic_int_get(&ns->looppoint_pending) < 0) {
+        uint64_t *count = g_hash_table_lookup(ns->looppoint_pc_counts, &pc);
+        if (!count) {
+            uint64_t *key = g_new(uint64_t, 1);
+            count = g_new0(uint64_t, 1);
+            *key = pc;
+            g_hash_table_insert(ns->looppoint_pc_counts, key, count);
+        }
+        (*count)++;
+        LoopPointTarget *target = g_ptr_array_index(ns->looppoint_targets,
+                                                    ns->looppoint_next);
+        LPTarget match_target = {
+            .region_id = target->region_id,
+            .pc = target->pc,
+            .count = target->count,
+        };
+        LPTargetMatch match = lp_target_match(&match_target, pc, *count);
+        if (match == LP_TARGET_HIT) {
+            g_atomic_int_set(&ns->looppoint_pending, ns->looppoint_next);
+            info_report("LoopPoint boundary region %u reached by hart %d at global PC 0x%" PRIx64
+                        " count %" PRIu64, target->region_id, cpu_idx, pc,
+                        *count);
+        } else if (match == LP_TARGET_MISSED) {
+            ns->looppoint_error = g_strdup_printf(
+                "region %u global PC 0x%" PRIx64 " count %" PRIu64
+                " was passed at count %" PRIu64,
+                target->region_id, target->pc, target->count, *count);
+            target_missed = true;
+        }
+    }
+    pending = g_atomic_int_get(&ns->looppoint_pending);
+    g_mutex_unlock(&ns->looppoint_lock);
+    if (pending < 0) {
+        if (target_missed) {
+            error_report("LoopPoint checkpoint pipeline failed: %s",
+                         ns->looppoint_error);
+            set_simpoint_checkpoint_exit();
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+        }
+        return;
+    }
+
+    /* Stop both harts at their next instruction boundary before serializing. */
+    my_gen = g_atomic_int_get(&ns->sync_info.barrier_gen);
+    arrived = g_atomic_int_add(&ns->sync_info.barrier_arrive, 1) + 1;
+    g_assert(arrived <= ns->sync_info.cpus);
+    if (arrived == 1) {
+        cpu_disable_ticks();
+        set_global_mtime();
+    }
+    if (arrived == ns->sync_info.cpus) {
+        LoopPointTarget *target = g_ptr_array_index(ns->looppoint_targets,
+                                                    pending);
+        /* The serializer consumes the first remaining path, not an absolute
+         * target index into this shrinking list. */
+        GList *path_node = g_list_first(ns->path_manager.checkpoint_path_list);
+        const char *checkpoint_path = path_node ?
+            ((GString *)path_node->data)->str : NULL;
+        if (serialize(0x80300000, cpu_idx, ns->sync_info.cpus, icount)) {
+            looppoint_write_marker_snapshot(ns, checkpoint_path, target->pc);
+            GList *first = g_list_first(ns->path_manager.checkpoint_path_list);
+            if (first) {
+                g_string_free(first->data, true);
+                ns->path_manager.checkpoint_path_list =
+                    g_list_delete_link(ns->path_manager.checkpoint_path_list,
+                                       first);
+            }
+            info_report("LoopPoint checkpoint saved for region %u",
+                        target->region_id);
+            ns->looppoint_next++;
+            if (ns->looppoint_next >= ns->looppoint_targets->len) {
+                set_simpoint_checkpoint_exit();
+            }
+        } else {
+            ns->looppoint_error = g_strdup_printf(
+                "checkpoint serialization failed for region %u",
+                target->region_id);
+            set_simpoint_checkpoint_exit();
+        }
+        g_atomic_int_set(&ns->looppoint_pending, -1);
+        g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
+        g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
+        cpu_enable_ticks();
+        check_exit(icount);
+    } else {
+        while (g_atomic_int_get(&ns->sync_info.barrier_gen) == my_gen) {
+            cpu_relax();
+        }
+    }
+
+    if (g_atomic_int_get(&simpoint_checkpoint_exit)) {
+        g_mutex_lock(&ns->looppoint_lock);
+        if (ns->looppoint_error) {
+            error_report("LoopPoint checkpoint pipeline failed: %s",
+                         ns->looppoint_error);
+            g_clear_pointer(&ns->looppoint_error, g_free);
+        }
+        g_mutex_unlock(&ns->looppoint_lock);
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+    }
+}
+
 static void sync_init(NEMUState *ns, gint cpus){
     ns->sync_info.cpus = cpus;
     // store online cpu info, when cpu exec before workload, online[cpu_idx] = 1
@@ -366,6 +531,22 @@ void multicore_checkpoint_init(MachineState *machine)
     int64_t cpus = ms->smp.cpus;
     local_nemu_state = ns;
 
+    if (ns->nemu_args.checkpoint_mode == LoopPointCheckpointing && cpus != 2) {
+        error_report("LoopPoint checkpoint prototype currently requires exactly two harts");
+        exit(1);
+    }
+    if (ns->nemu_args.checkpoint_mode == LoopPointCheckpointing &&
+        !qemu_tcg_mttcg_enabled()) {
+        error_report("LoopPoint checkpoint coordination requires MTTCG (thread=multi)");
+        exit(1);
+    }
+    ns->looppoint_next = 0;
+    ns->looppoint_pending = -1;
+    if (ns->nemu_args.checkpoint_mode == LoopPointCheckpointing) {
+        g_mutex_init(&ns->looppoint_lock);
+        ns->looppoint_pc_counts = g_hash_table_new_full(
+            g_int64_hash, g_int64_equal, g_free, g_free);
+    }
     sync_init(ns, cpus);
 
     ns->cs_vec = g_malloc0(sizeof(CPUState*)*cpus);

@@ -80,6 +80,12 @@ typedef struct SimpointInfo{
     GList *weights;
 }SimpointInfo_t;
 
+typedef struct LoopPointTarget {
+    guint region_id;
+    uint64_t pc;
+    uint64_t count;
+} LoopPointTarget;
+
 typedef struct sync_info{
     gint cpus;
     gint *online;
@@ -103,6 +109,7 @@ enum CheckpointMode{
     SimpointCheckpointing,
     UniformCheckpointing,
     SyncUniformCheckpoint,
+    LoopPointCheckpointing,
 };
 
 typedef enum{
@@ -116,6 +123,7 @@ typedef struct{
     char *checkpoint;
     char *gcpt_restore;
     char *simpoint_path;
+    char *looppoint_targets_path;
 
     GString *config_name;
     GString *base_dir;
@@ -140,6 +148,12 @@ struct NEMUState{
     Checkpoint_t checkpoint_info;
     PathManager_t path_manager;
     SimpointInfo_t simpoint_info;
+    GPtrArray *looppoint_targets;
+    GHashTable *looppoint_pc_counts;
+    GMutex looppoint_lock;
+    gint looppoint_pending;
+    guint looppoint_next;
+    gchar *looppoint_error;
     SyncInfo_t sync_info;
     CheckpointFunc cpt_func;
 
