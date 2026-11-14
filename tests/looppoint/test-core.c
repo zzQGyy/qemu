@@ -4,9 +4,12 @@
 static unsigned regions, markers;
 static uint64_t work0, work1;
 static unsigned start_hart;
-static uint64_t end_pc, end_count;
+static uint64_t end_pc, end_count, end_branch_pc, end_branch_count;
 static bool saw_local_bbv, saw_global_bbv, saw_bb_inst, end_marker_taken;
 static bool second_region_global_bbv_is_local;
+static uint64_t observed_loop_iterations, observed_loop_work;
+static bool observed_loop_compute;
+static unsigned observed_loop_events;
 static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
                       void *opaque)
 {
@@ -19,23 +22,37 @@ static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
     start_hart = a->hart;
     end_pc = b->pc;
     end_count = b->count;
+    end_branch_pc = b->branch_pc;
+    end_branch_count = b->branch_count;
     end_marker_taken = b->taken_branch;
     work0 = s->region_work[0];
     work1 = s->region_work[1];
+    uint64_t bb_end_pc = b->taken_branch ? b->branch_pc : b->pc;
     char local_key[64];
-    g_snprintf(local_key, sizeof(local_key), "hart0:0x%" PRIx64, b->pc);
+    g_snprintf(local_key, sizeof(local_key), "hart0:0x%" PRIx64, bb_end_pc);
     saw_local_bbv = g_hash_table_contains(s->bbv, local_key);
     char global_key[32];
-    g_snprintf(global_key, sizeof(global_key), "0x%" PRIx64, b->pc);
+    g_snprintf(global_key, sizeof(global_key), "0x%" PRIx64, bb_end_pc);
     saw_global_bbv = g_hash_table_contains(s->global_bbv, global_key);
-    saw_bb_inst = g_hash_table_contains(s->bb_inst, &b->pc);
+    saw_bb_inst = g_hash_table_contains(s->bb_inst, &bb_end_pc);
     g_assert_cmpuint(b->count, >, 0);
 }
 static void marker_cb(LPState *s, const LPMarker *m, void *opaque)
 {
     (void)opaque;
     markers++;
-    g_assert_cmpuint(m->count, ==, lp_count(s, m->pc));
+    g_assert_cmpuint(m->count, ==, lp_count(s, m->pc) + 1);
+}
+static void loop_marker_cb(LPState *s, const LPMarker *m, void *opaque)
+{
+    (void)s;
+    (void)opaque;
+    observed_loop_events++;
+    if (m->iteration_index) {
+        observed_loop_iterations++;
+        observed_loop_work = m->iteration_work;
+        observed_loop_compute = m->iteration_has_compute;
+    }
 }
 static void test_all_harts(void)
 {
@@ -53,12 +70,14 @@ static void test_all_harts(void)
     lp_observe(s, 0, 0x100, 0x13, true); /* observed taken branch target */
     g_assert_cmpuint(regions, ==, 1);
     g_assert_cmpuint(start_hart, ==, 0);
-    g_assert_cmphex(end_pc, ==, 0x108);
+    g_assert_cmphex(end_pc, ==, 0x100);
     g_assert_cmpuint(work0, ==, 3);
     g_assert_cmpuint(work1, ==, 2);
     g_assert_cmpuint(s->total_work[1], ==, 2);
     g_assert_cmpuint(s->region_work[0], ==, 1);
-    g_assert_cmpuint(end_count, ==, 1);
+    g_assert_cmpuint(end_count, ==, 3);
+    g_assert_cmphex(end_branch_pc, ==, 0x108);
+    g_assert_cmpuint(end_branch_count, ==, 1);
     g_assert_true(end_marker_taken);
     g_assert_cmpuint(lp_count(s, 0x100), ==, 3);
     g_assert_true(saw_local_bbv);
@@ -102,6 +121,56 @@ static void test_not_taken_backward_branch_does_not_close_region(void)
     lp_observe(s, 0, 0x108, 0xfe000ce3, true);
     lp_observe(s, 0, 0x10c, 0x13, true); /* fallthrough: not taken */
     g_assert_cmpuint(regions, ==, 0);
+    lp_free(s);
+}
+static void test_unselected_loop_does_not_close_region(void)
+{
+    regions = markers = 0;
+    LPState *s = lp_new(2, 2, 0x100, 0x200, 0x100, 0x200,
+                        marker_cb, region_cb, NULL);
+    lp_add_loop_marker(s, 0x10c);
+    lp_observe(s, 0, 0x100, 0x13, true);
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true);
+    lp_observe(s, 0, 0x100, 0x13, true);
+    g_assert_cmpuint(regions, ==, 0);
+    g_assert_cmpuint(markers, ==, 0);
+    lp_free(s);
+}
+static void test_loop_trace_captures_iteration_work_and_compute(void)
+{
+    observed_loop_iterations = observed_loop_work = 0;
+    observed_loop_events = 0;
+    observed_loop_compute = false;
+    LPState *s = lp_new(2, 10000, 0x100, 0x200, 0x100, 0x200,
+                        loop_marker_cb, NULL, NULL);
+    lp_observe(s, 0, 0x100, 0x00150513, true); /* compute */
+    lp_observe(s, 0, 0x104, 0x00053503, true); /* load */
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true); /* loop back */
+    g_assert_true(s->branches[0].valid);
+    lp_observe(s, 0, 0x100, 0x00150513, true);
+    g_assert_true(s->loops[0].active);
+    g_assert_cmpuint(observed_loop_events, >=, 1);
+    lp_observe(s, 0, 0x104, 0x00053503, true);
+    g_assert_true(s->loops[0].active);
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true);
+    lp_observe(s, 0, 0x100, 0x00150513, true);
+    g_assert_cmpuint(observed_loop_iterations, ==, 1);
+    g_assert_cmpuint(observed_loop_work, ==, 3);
+    g_assert_true(observed_loop_compute);
+    lp_free(s);
+}
+static void test_dynamic_exclusion_preserves_raw_work_and_bbv(void)
+{
+    LPState *s = lp_new(2, 100, 0x100, 0x200, 0x100, 0x200,
+                        NULL, NULL, NULL);
+    lp_exclude_work_pc(s, 0x104);
+    lp_observe(s, 0, 0x100, 0x00150513, true);
+    lp_observe(s, 0, 0x104, 0x00053503, true);
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true);
+    g_assert_cmpuint(s->total_work[0], ==, 2);
+    g_assert_cmpuint(s->raw_total_work[0], ==, 3);
+    g_assert_true(g_hash_table_contains(s->raw_bbv, "hart0:0x108"));
+    g_assert_false(g_hash_table_contains(s->bbv, "hart0:0x108"));
     lp_free(s);
 }
 static void test_target_parser_preserves_hart_identity(void)
@@ -188,6 +257,12 @@ int main(int argc, char **argv)
                     test_global_bbv_resets_at_region_boundary);
     g_test_add_func("/looppoint/not-taken-branch",
                     test_not_taken_backward_branch_does_not_close_region);
+    g_test_add_func("/looppoint/unselected-loop",
+                    test_unselected_loop_does_not_close_region);
+    g_test_add_func("/looppoint/loop-iteration-trace",
+                    test_loop_trace_captures_iteration_work_and_compute);
+    g_test_add_func("/looppoint/dynamic-work-exclusion",
+                    test_dynamic_exclusion_preserves_raw_work_and_bbv);
     g_test_add_func("/looppoint/target-parser",
                     test_target_parser_preserves_hart_identity);
     g_test_add_func("/looppoint/exact-target-count",

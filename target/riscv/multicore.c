@@ -404,11 +404,14 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
         bool hit = false;
         uint64_t marker_count = 0;
         if (target->require_taken_branch) {
-            if (had_branch && previous.pc == target->pc) {
-                marker_count = previous.count;
-                if (previous.count == target->count && branch_taken) {
+            uint64_t resolved_branch_pc = branch_taken ? previous.branch_pc : previous.pc;
+            uint64_t resolved_branch_count = branch_taken ?
+                previous.branch_count : previous.count;
+            if (had_branch && resolved_branch_pc == target->pc) {
+                marker_count = resolved_branch_count;
+                if (resolved_branch_count == target->count && branch_taken) {
                     hit = true;
-                } else if (previous.count >= target->count) {
+                } else if (resolved_branch_count >= target->count) {
                     target_missed = true;
                 }
             }

@@ -18,9 +18,12 @@ static LPState *state;
 static GMutex lock;
 static GPtrArray *instructions;
 static FILE *regions_file;
-static char *target_dir, *workload;
+static FILE *loops_file;
+static FILE *loop_bodies_file;
+static char *target_dir, *workload, *loop_marker_path, *excluded_work_pcs_path;
 static uint64_t interval, app_begin, app_end, marker_begin, marker_end;
 static unsigned expected_harts;
+static uint64_t profiled_work[LP_MAX_HARTS], profiled_raw_work[LP_MAX_HARTS];
 
 static bool parse_u64(const char *s, uint64_t *out)
 {
@@ -35,8 +38,26 @@ static bool parse_u64(const char *s, uint64_t *out)
 static void on_marker(LPState *s, const LPMarker *m, void *opaque)
 {
     (void)opaque;
+    if (!loops_file || !m->taken_branch) {
+        return;
+    }
+    fprintf(loops_file,
+            "{\"hart\":%u,\"header_pc\":\"0x%" PRIx64
+            "\",\"header_count\":%" PRIu64
+            ",\"branch_pc\":\"0x%" PRIx64
+            "\",\"branch_count\":%" PRIu64
+            ",\"iteration\":%" PRIu64
+            ",\"iteration_work\":%" PRIu64
+            ",\"has_load\":%s,\"has_compute\":%s"
+            ",\"has_side_effect\":%s,\"has_atomic\":%s}\n",
+            m->hart, m->pc, m->count, m->branch_pc, m->branch_count,
+            m->iteration_index, m->iteration_work,
+            m->iteration_has_load ? "true" : "false",
+            m->iteration_has_compute ? "true" : "false",
+            m->iteration_has_side_effect ? "true" : "false",
+            m->iteration_has_atomic ? "true" : "false");
+    fflush(loops_file);
     (void)s;
-    (void)m;
 }
 static gint compare_string_ptr(gconstpointer a, gconstpointer b)
 {
@@ -49,7 +70,13 @@ static void on_region(LPState *s, const LPMarker *begin,
     GHashTableIter iter;
     gpointer key, value;
     uint64_t work[LP_MAX_HARTS];
+    uint64_t raw_work[LP_MAX_HARTS];
     memcpy(work, s->region_work, sizeof(work));
+    memcpy(raw_work, s->raw_region_work, sizeof(raw_work));
+    for (unsigned h = 0; h < s->harts; h++) {
+        profiled_work[h] += work[h];
+        profiled_raw_work[h] += raw_work[h];
+    }
     GPtrArray *features = g_ptr_array_new();
     g_hash_table_iter_init(&iter, s->bbv);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
@@ -57,19 +84,34 @@ static void on_region(LPState *s, const LPMarker *begin,
     }
     g_ptr_array_sort(features, compare_string_ptr);
     fprintf(regions_file,
-            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\"},"
-            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\"},"
-            "\"work\":[%" PRIu64 ",%" PRIu64 "],\"fingerprint\":\"%" PRIx64 "\",\"bbv\":{",
+            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\"},"
+            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\"},"
+            "\"work\":[%" PRIu64 ",%" PRIu64 "],\"raw_work\":[%" PRIu64 ",%" PRIu64 "],"
+            "\"excluded_work\":[%" PRIu64 ",%" PRIu64 "],\"fingerprint\":\"%" PRIx64 "\",\"bbv\":{",
             s->region_index, begin->hart, begin->pc, begin->count,
             begin->taken_branch ? "taken" : "pc",
+            begin->branch_pc, begin->branch_count,
             end->hart, end->pc, end->count,
             end->taken_branch ? "taken" : "pc",
-            work[0], work[1], s->region_fingerprint);
+            end->branch_pc, end->branch_count,
+            work[0], work[1], raw_work[0], raw_work[1],
+            raw_work[0] - work[0], raw_work[1] - work[1],
+            s->region_fingerprint);
     for (guint i = 0; i < features->len; i++) {
         const char *feature = g_ptr_array_index(features, i);
         uint64_t *count = g_hash_table_lookup(s->bbv, feature);
         fprintf(regions_file, "%s\"%s\":%" PRIu64,
                 i ? "," : "", feature, *count);
+    }
+    fprintf(regions_file, "},\"raw_bbv\":{");
+    g_hash_table_iter_init(&iter, s->raw_bbv);
+    bool raw_first = true;
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const char *feature = key;
+        uint64_t *count = value;
+        fprintf(regions_file, "%s\"%s\":%" PRIu64,
+                raw_first ? "" : ",", feature, *count);
+        raw_first = false;
     }
     fprintf(regions_file, "},\"global_bbv\":{");
     g_hash_table_iter_init(&iter, s->global_bbv);
@@ -80,6 +122,16 @@ static void on_region(LPState *s, const LPMarker *begin,
         fprintf(regions_file, "%s\"%s\":%" PRIu64,
                 global_first ? "" : ",", feature, *count);
         global_first = false;
+    }
+    fprintf(regions_file, "},\"raw_global_bbv\":{");
+    g_hash_table_iter_init(&iter, s->raw_global_bbv);
+    bool raw_global_first = true;
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        const char *feature = key;
+        uint64_t *count = value;
+        fprintf(regions_file, "%s\"%s\":%" PRIu64,
+                raw_global_first ? "" : ",", feature, *count);
+        raw_global_first = false;
     }
     fprintf(regions_file, "},\"bb_inst\":{");
     g_hash_table_iter_init(&iter, s->bb_inst);
@@ -136,13 +188,48 @@ static void at_exit(void *userdata)
         for (unsigned h = 0; h < state->harts; h++) total += state->total_work[h];
         fprintf(stderr, "From plugin, all exec instrs %" PRIu64 "\n", total);
         if (regions_file) {
+            uint64_t work = 0, raw_work = 0, pre_region = 0;
+            for (unsigned h = 0; h < state->harts; h++) {
+                work += profiled_work[h];
+                raw_work += profiled_raw_work[h];
+                pre_region += state->pre_region_work[h];
+            }
             fprintf(regions_file,
                     "{\"type\":\"complete\",\"regions\":%" PRIu64
-                    ",\"work\":%" PRIu64 "}\n",
-                    state->region_index, total);
+                    ",\"work\":%" PRIu64 ",\"raw_work\":%" PRIu64
+                    ",\"total_work\":%" PRIu64 ",\"filtered_total_work\":%" PRIu64
+                    ",\"pre_region_work\":%" PRIu64
+                    ",\"post_region_work\":%" PRIu64 "}\n",
+                    state->region_index, work, raw_work,
+                    state->raw_total_work[0] + state->raw_total_work[1],
+                    total, pre_region, state->post_region_work);
+        }
+        if (loop_bodies_file) {
+            GHashTableIter body_iter;
+            gpointer branch_key, body_value;
+            g_hash_table_iter_init(&body_iter, state->loop_body_pcs);
+            while (g_hash_table_iter_next(&body_iter, &branch_key, &body_value)) {
+                uint64_t branch_pc = *(uint64_t *)branch_key;
+                GHashTable *body = body_value;
+                GHashTableIter pc_iter;
+                gpointer pc_key;
+                bool first = true;
+                fprintf(loop_bodies_file,
+                        "{\"branch_pc\":\"0x%" PRIx64 "\",\"pcs\":[",
+                        branch_pc);
+                g_hash_table_iter_init(&pc_iter, body);
+                while (g_hash_table_iter_next(&pc_iter, &pc_key, NULL)) {
+                    fprintf(loop_bodies_file, "%s\"0x%" PRIx64 "\"",
+                            first ? "" : ",", *(uint64_t *)pc_key);
+                    first = false;
+                }
+                fprintf(loop_bodies_file, "]}\n");
+            }
         }
     }
     if (regions_file) { fclose(regions_file); regions_file = NULL; }
+    if (loops_file) { fclose(loops_file); loops_file = NULL; }
+    if (loop_bodies_file) { fclose(loop_bodies_file); loop_bodies_file = NULL; }
     g_mutex_unlock(&lock);
     if (state) { lp_free(state); state = NULL; }
     if (instructions) { g_ptr_array_free(instructions, true); instructions = NULL; }
@@ -168,6 +255,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         else if (!strcmp(kv[0], "marker-begin") && parse_u64(kv[1], &marker_begin)) {}
         else if (!strcmp(kv[0], "marker-end") && parse_u64(kv[1], &marker_end)) {}
         else if (!strcmp(kv[0], "harts") && parse_u64(kv[1], &harts)) {}
+        else if (!strcmp(kv[0], "loop-markers")) loop_marker_path = g_strdup(kv[1]);
+        else if (!strcmp(kv[0], "exclude-work-pcs")) excluded_work_pcs_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "exclude")) g_ptr_array_add(exclude_ranges, g_strdup(kv[1]));
         else { fprintf(stderr, "looppoint: invalid plugin argument %s\n", kv[0]); g_ptr_array_free(exclude_ranges, TRUE); return -1; }
         (void)n;
@@ -183,9 +272,61 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     char *p = g_build_filename(target_dir, "looppoint-regions.jsonl", NULL);
     regions_file = fopen(p, "w"); g_free(p);
     if (!regions_file) return -1;
+    p = g_build_filename(target_dir, "looppoint-loops.jsonl", NULL);
+    loops_file = fopen(p, "w"); g_free(p);
+    if (!loops_file) return -1;
+    p = g_build_filename(target_dir, "looppoint-loop-bodies.jsonl", NULL);
+    loop_bodies_file = fopen(p, "w"); g_free(p);
+    if (!loop_bodies_file) return -1;
     expected_harts = harts;
     state = lp_new(harts, interval, app_begin, app_end, marker_begin, marker_end,
                    on_marker, on_region, NULL);
+    if (loop_marker_path) {
+        g_autofree char *marker_text = NULL;
+        gsize marker_length = 0;
+        if (!g_file_get_contents(loop_marker_path, &marker_text,
+                                 &marker_length, NULL)) {
+            fprintf(stderr, "looppoint: cannot read selected loop-marker file\n");
+            return -1;
+        }
+        g_auto(GStrv) marker_lines = g_strsplit(marker_text, "\n", -1);
+        for (guint i = 0; marker_lines[i]; i++) {
+            uint64_t branch_pc;
+            if (!marker_lines[i][0] || marker_lines[i][0] == '#') {
+                continue;
+            }
+            if (!parse_u64(marker_lines[i], &branch_pc)) {
+                fprintf(stderr, "looppoint: invalid selected loop marker line %u\n", i + 1);
+                return -1;
+            }
+            lp_add_loop_marker(state, branch_pc);
+        }
+        if (!g_hash_table_size(state->loop_markers)) {
+            fprintf(stderr, "looppoint: selected loop-marker file is empty\n");
+            return -1;
+        }
+    }
+    if (excluded_work_pcs_path) {
+        g_autofree char *pc_text = NULL;
+        gsize pc_length = 0;
+        if (!g_file_get_contents(excluded_work_pcs_path, &pc_text,
+                                 &pc_length, NULL)) {
+            fprintf(stderr, "looppoint: cannot read filtered-work PC file\n");
+            return -1;
+        }
+        g_auto(GStrv) pc_lines = g_strsplit(pc_text, "\n", -1);
+        for (guint i = 0; pc_lines[i]; i++) {
+            uint64_t pc;
+            if (!pc_lines[i][0] || pc_lines[i][0] == '#') {
+                continue;
+            }
+            if (!parse_u64(pc_lines[i], &pc)) {
+                fprintf(stderr, "looppoint: invalid filtered-work PC line %u\n", i + 1);
+                return -1;
+            }
+            lp_exclude_work_pc(state, pc);
+        }
+    }
     for (guint i = 0; i < exclude_ranges->len; i++) {
         char *range = g_ptr_array_index(exclude_ranges, i);
         char *sep = strchr(range, ':'); uint64_t begin, end;

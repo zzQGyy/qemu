@@ -12,12 +12,26 @@
 #include <string.h>
 #define LP_MAX_HARTS 8
 
-typedef struct { unsigned hart; uint64_t pc, count; bool taken_branch; } LPMarker;
+typedef struct {
+    unsigned hart;
+    uint64_t pc, count;
+    uint64_t branch_pc, branch_count;
+    uint64_t iteration_work, iteration_index;
+    bool iteration_has_load, iteration_has_compute, iteration_has_side_effect;
+    bool iteration_has_atomic;
+    bool taken_branch;
+} LPMarker;
 typedef struct {
     LPMarker marker;
     uint64_t target;
     bool valid, marker_eligible;
 } LPBranchTracker;
+typedef struct {
+    bool active;
+    uint64_t header_pc, iterations, iteration_work;
+    bool has_load, has_compute, has_side_effect, has_atomic;
+    uint64_t branch_pc;
+} LPLoopState;
 typedef struct {
     unsigned region_id;
     uint64_t pc, count;
@@ -31,13 +45,20 @@ struct LPState {
     unsigned harts;
     uint64_t interval, begin, end, marker_begin, marker_end;
     uint64_t total_work[LP_MAX_HARTS], region_work[LP_MAX_HARTS];
+    uint64_t raw_total_work[LP_MAX_HARTS], raw_region_work[LP_MAX_HARTS];
     uint64_t bb_start[LP_MAX_HARTS], bb_size[LP_MAX_HARTS];
+    bool bb_excluded[LP_MAX_HARTS];
     uint64_t fingerprint, start_fingerprint, region_fingerprint;
     LPMarker last_marker;
     LPBranchTracker branches[LP_MAX_HARTS];
+    LPLoopState loops[LP_MAX_HARTS];
     uint64_t start_work[LP_MAX_HARTS];
-    GHashTable *counts, *bbv, *global_bbv, *bb_inst, *bbids;
+    GHashTable *counts, *bbv, *global_bbv, *raw_bbv, *raw_global_bbv;
+    GHashTable *bb_inst, *bbids, *loop_markers;
+    GHashTable *loop_body_pcs, *excluded_work_pcs;
     uint64_t next_bbid, region_index;
+    uint64_t pre_region_work[LP_MAX_HARTS];
+    uint64_t post_region_work;
     GArray *excluded;
     LPMarker start;
     bool have_start;
@@ -125,6 +146,45 @@ static inline bool lp_control(uint32_t op)
     return (q == 1 && (f == 5 || f == 6 || f == 7)) ||
            (q == 2 && f == 4 && ((op >> 7) & 31) && !(op & 0x7c));
 }
+static inline bool lp_load(uint32_t op)
+{
+    if ((op & 3) == 3) {
+        unsigned opcode = op & 0x7f;
+        return opcode == 0x03 || opcode == 0x07;
+    }
+    return false;
+}
+static inline bool lp_side_effect(uint32_t op)
+{
+    if ((op & 3) == 3) {
+        unsigned opcode = op & 0x7f;
+        return opcode == 0x23 ||
+               opcode == 0x0f || opcode == 0x73;
+    }
+    return false;
+}
+static inline bool lp_atomic(uint32_t op)
+{
+    return (op & 3) == 3 && (op & 0x7f) == 0x2f;
+}
+static inline bool lp_nop(uint32_t op)
+{
+    if ((op & 3) == 3) {
+        return (op & 0x7f) == 0x13 && (op >> 7 & 31) == 0 &&
+               (op >> 15 & 31) == 0 && (op >> 20) == 0;
+    }
+    return op == 0x0001;
+}
+static inline bool lp_trivial_move(uint32_t op)
+{
+    if ((op & 3) == 2 && ((op >> 13) & 7) == 4 &&
+        !(op & 0x1000) && ((op >> 2) & 31) != 0) {
+        return true;
+    }
+    return (op & 3) == 3 && (op & 0x7f) == 0x13 &&
+           ((op >> 20) & 0xfff) == 0 && ((op >> 7) & 31) != 0 &&
+           ((op >> 15) & 31) != 0;
+}
 static inline bool lp_backward(uint32_t op)
 {
     if ((op & 3) == 3) {
@@ -154,8 +214,12 @@ static inline void lp_flush(LPState *s, unsigned hart, uint64_t end_pc)
         g_snprintf(local_key, sizeof(local_key), "hart%u:0x%" PRIx64,
                    hart, end_pc);
         g_snprintf(global_key, sizeof(global_key), "0x%" PRIx64, end_pc);
-        lp_add(s->bbv, local_key, 1);
-        lp_add(s->global_bbv, global_key, 1);
+        lp_add(s->raw_bbv, local_key, 1);
+        lp_add(s->raw_global_bbv, global_key, 1);
+        if (!s->bb_excluded[hart]) {
+            lp_add(s->bbv, local_key, 1);
+            lp_add(s->global_bbv, global_key, 1);
+        }
         *length = s->bb_size[hart];
         if (!g_hash_table_contains(s->bb_inst, &end_pc)) {
             uint64_t *key = g_new(uint64_t, 1);
@@ -165,12 +229,35 @@ static inline void lp_flush(LPState *s, unsigned hart, uint64_t end_pc)
             g_free(length);
         }
         s->bb_size[hart] = 0;
+        s->bb_excluded[hart] = false;
     }
 }
 static inline void lp_exclude(LPState *s, uint64_t begin, uint64_t end)
 {
     LPRange r = {begin, end};
     g_array_append_val(s->excluded, r);
+}
+static inline void lp_add_loop_marker(LPState *s, uint64_t branch_pc)
+{
+    uint64_t *key = g_new(uint64_t, 1);
+    *key = branch_pc;
+    g_hash_table_add(s->loop_markers, key);
+}
+static inline GHashTable *lp_new_pc_set(void)
+{
+    return g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+}
+static inline void lp_add_pc_to_set(GHashTable *set, uint64_t pc)
+{
+    if (!g_hash_table_contains(set, &pc)) {
+        uint64_t *key = g_new(uint64_t, 1);
+        *key = pc;
+        g_hash_table_add(set, key);
+    }
+}
+static inline void lp_exclude_work_pc(LPState *s, uint64_t pc)
+{
+    lp_add_pc_to_set(s->excluded_work_pcs, pc);
 }
 static inline LPState *lp_new(unsigned harts, uint64_t interval,
                               uint64_t begin, uint64_t end,
@@ -186,7 +273,15 @@ static inline LPState *lp_new(unsigned harts, uint64_t interval,
     s->counts = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     s->bbv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     s->global_bbv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    s->raw_bbv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    s->raw_global_bbv = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
     s->bb_inst = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
+    s->loop_markers = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                             g_free, NULL);
+    s->loop_body_pcs = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                              g_free, (GDestroyNotify)g_hash_table_destroy);
+    s->excluded_work_pcs = lp_new_pc_set();
     s->excluded = g_array_new(false, false, sizeof(LPRange));
     s->fingerprint = UINT64_C(14695981039346656037);
     return s;
@@ -197,6 +292,7 @@ static inline void lp_close(LPState *s, LPMarker end)
     for (unsigned h = 0; h < s->harts; h++) n += s->region_work[h];
     if (n && s->on_region) { s->on_region(s, &s->start, &end, s->opaque); }
     memset(s->region_work, 0, sizeof(s->region_work));
+    memset(s->raw_region_work, 0, sizeof(s->raw_region_work));
     g_hash_table_remove_all(s->bbv);
     g_hash_table_remove_all(s->global_bbv);
     s->start = end;
@@ -259,6 +355,10 @@ static inline bool lp_branch_resolve(LPBranchTracker *tracker,
     taken = next_pc == tracker->target;
     if (taken && marker) {
         *marker = tracker->marker;
+        marker->branch_pc = tracker->marker.pc;
+        marker->branch_count = tracker->marker.count;
+        marker->pc = tracker->target;
+        marker->iteration_work = 0;
         marker->taken_branch = true;
     }
     tracker->valid = false;
@@ -275,7 +375,8 @@ static inline bool lp_branch_arm(LPBranchTracker *tracker, unsigned hart,
         return false;
     }
     tracker->marker = (LPMarker){
-        .hart = hart, .pc = pc, .count = count, .taken_branch = false,
+        .hart = hart, .pc = pc, .count = count,
+        .branch_pc = 0, .branch_count = 0, .taken_branch = false,
     };
     tracker->target = target;
     return true;
@@ -286,9 +387,65 @@ static inline void lp_resolve_branch(LPState *s, unsigned hart,
     LPMarker marker;
     uint64_t global_work = 0;
     LPBranchTracker *tracker = &s->branches[hart];
-    if (!lp_branch_resolve(tracker, next_pc, &marker) ||
-        !tracker->marker_eligible) {
+    if (!tracker->valid) {
         return;
+    }
+    if (!lp_branch_resolve(tracker, next_pc, &marker)) {
+        s->loops[hart].active = false;
+        return;
+    }
+    if (!tracker->marker_eligible ||
+        (g_hash_table_size(s->loop_markers) &&
+         !g_hash_table_contains(s->loop_markers, &tracker->marker.pc))) {
+        s->loops[hart].active = false;
+        return;
+    }
+    if (!s->have_start && g_hash_table_size(s->loop_markers)) {
+        s->start = marker;
+        s->start_fingerprint = s->fingerprint;
+        s->region_fingerprint = UINT64_C(14695981039346656037);
+        memcpy(s->start_work, s->total_work, sizeof(s->start_work));
+        memset(s->region_work, 0, sizeof(s->region_work));
+        memset(s->raw_region_work, 0, sizeof(s->raw_region_work));
+        memset(s->bb_size, 0, sizeof(s->bb_size));
+        g_hash_table_remove_all(s->bbv);
+        g_hash_table_remove_all(s->global_bbv);
+        g_hash_table_remove_all(s->raw_bbv);
+        g_hash_table_remove_all(s->raw_global_bbv);
+        g_hash_table_remove_all(s->raw_bbv);
+        g_hash_table_remove_all(s->raw_global_bbv);
+        s->have_start = true;
+    }
+    LPLoopState *loop = &s->loops[hart];
+    if (loop->active) {
+        marker.iteration_work = loop->iteration_work;
+        marker.iteration_index = loop->iterations;
+        marker.iteration_has_load = loop->has_load;
+        marker.iteration_has_compute = loop->has_compute;
+        marker.iteration_has_side_effect = loop->has_side_effect;
+        marker.iteration_has_atomic = loop->has_atomic;
+    }
+    marker.count = lp_count(s, marker.pc) + 1;
+    loop->active = true;
+    loop->header_pc = marker.pc;
+    loop->iterations++;
+    loop->iteration_work = 0;
+    loop->has_load = false;
+    loop->has_compute = false;
+    loop->has_side_effect = false;
+    loop->has_atomic = false;
+    loop->branch_pc = marker.branch_pc;
+    if (loop->branch_pc) {
+        GHashTable *body = g_hash_table_lookup(s->loop_body_pcs,
+                                               &loop->branch_pc);
+        if (!body) {
+            uint64_t *key = g_new(uint64_t, 1);
+            *key = loop->branch_pc;
+            body = lp_new_pc_set();
+            g_hash_table_insert(s->loop_body_pcs, key, body);
+        }
+        lp_add_pc_to_set(body, marker.pc);
+        lp_add_pc_to_set(body, loop->branch_pc);
     }
     for (unsigned i = 0; i < s->harts; i++) {
         global_work += s->region_work[i];
@@ -305,22 +462,33 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
 {
     g_assert(hart < s->harts);
     lp_resolve_branch(s, hart, pc);
-    bool valid = user && pc >= s->begin && pc < s->end;
-    for (unsigned i = 0; valid && i < s->excluded->len; i++) {
+    bool in_app = user && pc >= s->begin && pc < s->end;
+    bool included = in_app;
+    for (unsigned i = 0; included && i < s->excluded->len; i++) {
         LPRange *r = &g_array_index(s->excluded, LPRange, i);
-        valid = !(pc >= r->begin && pc < r->end);
+        included = !(pc >= r->begin && pc < r->end);
     }
-    if (!valid) {
+    if (!in_app) {
         s->bb_size[hart] = 0;
+        s->bb_excluded[hart] = false;
         return;
     }
+    bool excluded_pc = g_hash_table_contains(s->excluded_work_pcs, &pc);
+    included &= !excluded_pc;
+    s->raw_region_work[hart]++;
+    s->raw_total_work[hart]++;
+    if (!s->have_start && g_hash_table_size(s->loop_markers)) {
+        s->pre_region_work[hart]++;
+    }
+    s->bb_excluded[hart] |= !included;
     LPMarker m = {
         .hart = hart, .pc = pc, .count = lp_count(s, pc) + 1,
+        .branch_pc = 0, .branch_count = 0,
         .taken_branch = false,
     };
     s->last_marker = m;
     bool marker_range = pc >= s->marker_begin && pc < s->marker_end;
-    if (!s->have_start) {
+    if (!s->have_start && g_hash_table_size(s->loop_markers) == 0 && included) {
         s->start = m; s->start_fingerprint = s->fingerprint;
         s->region_fingerprint = UINT64_C(14695981039346656037);
         memcpy(s->start_work, s->total_work, sizeof(s->start_work));
@@ -328,13 +496,31 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
     }
     if (!s->bb_size[hart]) { s->bb_start[hart] = pc; }
     s->bb_size[hart]++;
-    s->region_work[hart]++; s->total_work[hart]++;
-    s->fingerprint ^= pc; s->fingerprint *= UINT64_C(1099511628211);
-    s->fingerprint ^= op; s->fingerprint *= UINT64_C(1099511628211);
-    s->fingerprint ^= hart; s->fingerprint *= UINT64_C(1099511628211);
-    s->region_fingerprint ^= pc; s->region_fingerprint *= UINT64_C(1099511628211);
-    s->region_fingerprint ^= op; s->region_fingerprint *= UINT64_C(1099511628211);
-    s->region_fingerprint ^= hart; s->region_fingerprint *= UINT64_C(1099511628211);
+    if (included && s->loops[hart].active) {
+        s->loops[hart].iteration_work++;
+        s->loops[hart].has_load |= lp_load(op);
+        s->loops[hart].has_side_effect |= lp_side_effect(op);
+        s->loops[hart].has_atomic |= lp_atomic(op);
+        s->loops[hart].has_compute |=
+            !lp_control(op) && !lp_load(op) && !lp_side_effect(op) &&
+            !lp_atomic(op) && !lp_nop(op) && !lp_trivial_move(op);
+        if (s->loops[hart].branch_pc) {
+            GHashTable *body = g_hash_table_lookup(
+                s->loop_body_pcs, &s->loops[hart].branch_pc);
+            if (body) {
+                lp_add_pc_to_set(body, pc);
+            }
+        }
+    }
+    if (included) {
+        s->region_work[hart]++; s->total_work[hart]++;
+        s->fingerprint ^= pc; s->fingerprint *= UINT64_C(1099511628211);
+        s->fingerprint ^= op; s->fingerprint *= UINT64_C(1099511628211);
+        s->fingerprint ^= hart; s->fingerprint *= UINT64_C(1099511628211);
+        s->region_fingerprint ^= pc; s->region_fingerprint *= UINT64_C(1099511628211);
+        s->region_fingerprint ^= op; s->region_fingerprint *= UINT64_C(1099511628211);
+        s->region_fingerprint ^= hart; s->region_fingerprint *= UINT64_C(1099511628211);
+    }
     if (lp_control(op)) {
         lp_flush(s, hart, pc);
     }
@@ -346,20 +532,33 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
     for (unsigned h = 0; h < s->harts; h++) {
         global_work += s->region_work[h];
     }
-    lp_branch_arm(&s->branches[hart], hart, pc, m.count, op, marker_range);
+    lp_branch_arm(&s->branches[hart], hart, pc, m.count, op,
+                  marker_range && included);
 }
 static inline void lp_finish(LPState *s)
 {
     uint64_t n = 0;
-    for (unsigned h = 0; h < s->harts; h++) n += s->region_work[h];
+    for (unsigned h = 0; h < s->harts; h++) {
+        n += s->region_work[h];
+    }
     if (n && s->have_start) lp_close(s, s->last_marker);
+    else if (s->have_start) {
+        for (unsigned h = 0; h < s->harts; h++) {
+            s->post_region_work += s->raw_region_work[h];
+        }
+    }
 }
 static inline void lp_free(LPState *s)
 {
     g_hash_table_destroy(s->counts);
     g_hash_table_destroy(s->bbv);
     g_hash_table_destroy(s->global_bbv);
+    g_hash_table_destroy(s->raw_bbv);
+    g_hash_table_destroy(s->raw_global_bbv);
     g_hash_table_destroy(s->bb_inst);
+    g_hash_table_destroy(s->loop_markers);
+    g_hash_table_destroy(s->loop_body_pcs);
+    g_hash_table_destroy(s->excluded_work_pcs);
     g_array_free(s->excluded, true); g_free(s);
 }
 #endif
