@@ -57,11 +57,13 @@ static void on_region(LPState *s, const LPMarker *begin,
     }
     g_ptr_array_sort(features, compare_string_ptr);
     fprintf(regions_file,
-            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\"},"
-            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\"},"
+            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\"},"
+            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\"},"
             "\"work\":[%" PRIu64 ",%" PRIu64 "],\"fingerprint\":\"%" PRIx64 "\",\"bbv\":{",
             s->region_index, begin->hart, begin->pc, begin->count,
+            begin->taken_branch ? "taken" : "pc",
             end->hart, end->pc, end->count,
+            end->taken_branch ? "taken" : "pc",
             work[0], work[1], s->region_fingerprint);
     for (guint i = 0; i < features->len; i++) {
         const char *feature = g_ptr_array_index(features, i);

@@ -353,6 +353,7 @@ static void load_looppoint_targets(NEMUState *s, const char *base_output_path)
         target->region_id = parsed.region_id;
         target->pc = parsed.pc;
         target->count = parsed.count;
+        target->require_taken_branch = parsed.require_taken_branch;
         g_ptr_array_add(s->looppoint_targets, target);
         GString *path = g_string_new(NULL);
         g_string_printf(path, "%s/%u/_%u_1.zstd", base_output_path,
@@ -360,8 +361,9 @@ static void load_looppoint_targets(NEMUState *s, const char *base_output_path)
         s->path_manager.checkpoint_path_list =
             g_list_append(s->path_manager.checkpoint_path_list, path);
         info_report("LoopPoint checkpoint target region %u global PC 0x%" PRIx64
-                    " count %" PRIu64 " path %s", target->region_id,
-                    target->pc, target->count, path->str);
+                    " count %" PRIu64 " kind %s path %s", target->region_id,
+                    target->pc, target->count,
+                    target->require_taken_branch ? "taken" : "pc", path->str);
         continue;
     }
     if (s->looppoint_targets->len == 0) {

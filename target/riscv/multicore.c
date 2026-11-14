@@ -330,7 +330,7 @@ __attribute_maybe_unused__ static inline void multicore_try_take_cpt(NEMUState* 
 }
 
 void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
-                                     uint64_t pending_pc)
+                                     uint64_t current_pc)
 {
     GHashTableIter iter;
     gpointer key, value;
@@ -351,8 +351,8 @@ void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         uint64_t pc = *(uint64_t *)key;
         uint64_t count = *(uint64_t *)value;
-        /* The checkpoint is taken at the target PC before its instruction. */
-        if (pc == pending_pc && count > 0) {
+        /* The triggering callback is before the current instruction executes. */
+        if (pc == current_pc && count > 0) {
             count--;
         }
         g_string_append_printf(json, "%s\"0x%" PRIx64 "\":%" PRIu64,
@@ -371,7 +371,8 @@ void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
 }
 
 void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
-                                  int cpu_idx, uint64_t icount)
+                                  int cpu_idx, uint64_t icount,
+                                  uint32_t opcode)
 {
     gint pending;
     int my_gen, arrived;
@@ -386,6 +387,12 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
 
     g_mutex_lock(&ns->looppoint_lock);
     if (g_atomic_int_get(&ns->looppoint_pending) < 0) {
+        LPBranchTracker *branch = &ns->looppoint_branches[cpu_idx];
+        bool had_branch = branch->valid;
+        LPMarker previous = branch->marker;
+        bool branch_taken = lp_branch_resolve(branch, pc, &previous);
+        LoopPointTarget *target = g_ptr_array_index(ns->looppoint_targets,
+                                                    ns->looppoint_next);
         uint64_t *count = g_hash_table_lookup(ns->looppoint_pc_counts, &pc);
         if (!count) {
             uint64_t *key = g_new(uint64_t, 1);
@@ -394,25 +401,45 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
             g_hash_table_insert(ns->looppoint_pc_counts, key, count);
         }
         (*count)++;
-        LoopPointTarget *target = g_ptr_array_index(ns->looppoint_targets,
-                                                    ns->looppoint_next);
-        LPTarget match_target = {
-            .region_id = target->region_id,
-            .pc = target->pc,
-            .count = target->count,
-        };
-        LPTargetMatch match = lp_target_match(&match_target, pc, *count);
-        if (match == LP_TARGET_HIT) {
+        bool hit = false;
+        uint64_t marker_count = 0;
+        if (target->require_taken_branch) {
+            if (had_branch && previous.pc == target->pc) {
+                marker_count = previous.count;
+                if (previous.count == target->count && branch_taken) {
+                    hit = true;
+                } else if (previous.count >= target->count) {
+                    target_missed = true;
+                }
+            }
+        } else {
+            LPTarget match_target = {
+                .region_id = target->region_id,
+                .pc = target->pc,
+                .count = target->count,
+                .require_taken_branch = false,
+            };
+            LPTargetMatch match = lp_target_match(&match_target, pc, *count);
+            hit = match == LP_TARGET_HIT;
+            target_missed = match == LP_TARGET_MISSED;
+            marker_count = *count;
+        }
+        if (hit) {
             g_atomic_int_set(&ns->looppoint_pending, ns->looppoint_next);
-            info_report("LoopPoint boundary region %u reached by hart %d at global PC 0x%" PRIx64
-                        " count %" PRIu64, target->region_id, cpu_idx, pc,
-                        *count);
-        } else if (match == LP_TARGET_MISSED) {
+            ns->looppoint_resume_pc = pc;
+            info_report("LoopPoint boundary region %u global PC 0x%" PRIx64
+                        " count %" PRIu64 " kind %s confirmed at hart %d PC 0x%" PRIx64,
+                        target->region_id, target->pc, marker_count,
+                        target->require_taken_branch ? "taken" : "pc",
+                        cpu_idx, pc);
+        } else if (target_missed) {
             ns->looppoint_error = g_strdup_printf(
                 "region %u global PC 0x%" PRIx64 " count %" PRIu64
-                " was passed at count %" PRIu64,
-                target->region_id, target->pc, target->count, *count);
-            target_missed = true;
+                " was not reached with the profiled trigger semantics",
+                target->region_id, target->pc, target->count);
+        }
+        if (!hit) {
+            lp_branch_arm(branch, cpu_idx, pc, *count, opcode, true);
         }
     }
     pending = g_atomic_int_get(&ns->looppoint_pending);
@@ -444,7 +471,8 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
         const char *checkpoint_path = path_node ?
             ((GString *)path_node->data)->str : NULL;
         if (serialize(0x80300000, cpu_idx, ns->sync_info.cpus, icount)) {
-            looppoint_write_marker_snapshot(ns, checkpoint_path, target->pc);
+            looppoint_write_marker_snapshot(ns, checkpoint_path,
+                                             ns->looppoint_resume_pc);
             GList *first = g_list_first(ns->path_manager.checkpoint_path_list);
             if (first) {
                 g_string_free(first->data, true);

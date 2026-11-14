@@ -45,6 +45,15 @@ def main():
     symbols = {parts[2]: int(parts[0], 16) for line in nm.splitlines()
                if len(parts := line.split()) == 3}
     marker = symbols['owner_marker']
+    disassembly = subprocess.check_output(
+        ['riscv64-linux-gnu-objdump', '-d', str(root / 'lock.elf')], text=True)
+    import re
+    branch_match = re.search(
+        r'^\s*([0-9a-f]+):.*\b(?:bnez|beqz|bne|beq)\b.*<owner_marker>',
+        disassembly, re.MULTILINE)
+    if not branch_match:
+        raise AssertionError('could not find owner loop backward-branch marker')
+    branch_marker = int(branch_match.group(1), 16)
     base = [str(args.qemu.resolve()), '-m', '64M', '-smp', '2',
             '-cpu', 'rv64,v=false,h=false,smstateen=true',
             '-nographic', '-monitor', 'none']
@@ -54,7 +63,7 @@ def main():
         raise AssertionError('baseline did not complete correctly')
     targets = root / 'targets.tsv'
     counts = [100, 1000]
-    targets.write_text(''.join(f'{i}\t{marker:#x}\t{count}\n'
+    targets.write_text(''.join(f'{i}\t{branch_marker:#x}\t{count}\ttaken\n'
                                for i, count in enumerate(counts)))
     machine = (f'nemu,workload=lock,output-base-dir={root},config-name=cpt,'
                f'checkpoint-mode=LoopPointCheckpoint,looppoint-targets={targets}')
@@ -74,6 +83,11 @@ def main():
         sidecar = cpt.with_name(cpt.name + '.markers.json')
         if not cpt.is_file() or not sidecar.is_file():
             raise AssertionError(f'missing GCPT/sidecar: {cpt}')
+        marker_counts = json.loads(sidecar.read_text())['pc_counts']
+        if marker_counts.get(f'{branch_marker:#x}') != count:
+            raise AssertionError('taken-branch sidecar count was not inclusive')
+        if marker_counts.get(f'{marker:#x}') != count:
+            raise AssertionError('sidecar marker occurrence is inconsistent')
         data = subprocess.check_output(['zstd', '-dc', str(cpt)])
         if len(data) != 64 * 1024 * 1024:
             raise AssertionError('wrong RAM extent')
@@ -88,15 +102,15 @@ def main():
             if harts[-1]['s2'] != 0x12345000 + hart or harts[-1]['priv'] != 1:
                 raise AssertionError('per-hart register canary/privilege mismatch')
         if harts[0]['pc'] != marker:
-            raise AssertionError('owner not paused at selected marker')
+            raise AssertionError('owner did not pause at taken branch destination')
         waiting_pc = symbols['waiter_lock'] <= harts[1]['pc'] < symbols['main']
         lock, waiting, result = [u64(symbols[x]) for x in
                                   ('lock_word', 'waiting', 'shared_result')]
         iterations = u64(symbols['owner_iterations'])
         if not waiting_pc or (lock, waiting, result) != (1, 1, 41):
             raise AssertionError('checkpoint was not captured during lock contention')
-        if iterations != count - 1:
-            raise AssertionError(f'marker count mismatch: {iterations=} vs {count - 1}')
+        if iterations != count:
+            raise AssertionError(f'taken-branch count mismatch: {iterations=} vs {count}')
         text = run(base + ['-M', f'nemu,checkpoint={cpt},'
                            f'gcpt-restore={args.restorer.resolve()}'],
                    root, f'restore-{region}')
@@ -106,6 +120,20 @@ def main():
                           'owner_iterations': iterations, 'harts': harts,
                           'lock': lock, 'waiting': waiting,
                           'shared_result_before': result, 'shared_result_after': 42})
+    negative_targets = root / 'non-taken-targets.tsv'
+    negative_targets.write_text(f'9\t{branch_marker:#x}\t200000\ttaken\n')
+    negative_machine = (
+        f'nemu,workload=lock,output-base-dir={root},config-name=negative,'
+        f'checkpoint-mode=LoopPointCheckpoint,looppoint-targets={negative_targets}')
+    with (root / 'non-taken.out').open('w') as out, \
+            (root / 'non-taken.err').open('w') as err:
+        subprocess.run(base + ['-M', negative_machine, '-bios', str(root / 'lock.bin')],
+                       stdout=out, stderr=err, timeout=15, check=False)
+    negative_error = (root / 'non-taken.err').read_text()
+    if 'was not reached with the profiled trigger semantics' not in negative_error:
+        raise AssertionError('checkpoint accepted a profiled marker that was not taken')
+    if (root / 'negative/lock/9/_9_1.zstd').exists():
+        raise AssertionError('non-taken marker unexpectedly produced a checkpoint')
     # Negative control: the guest must detect a wrong restored register.
     damaged = bytearray(data)
     struct.pack_into('<Q', damaged, 0x400000 + 0xedde0 + 18 * 8, 0)
@@ -120,6 +148,7 @@ def main():
     result = {'functional_restore': 'pass', 'emu_modified': False,
               'sampling_accuracy': 'not_tested', 'performance': 'not_measured',
               'snapshots': snapshots, 'negative_control': 'pass',
+              'non_taken_marker_rejected': True,
               'qemu_sha256': hashlib.sha256(args.qemu.read_bytes()).hexdigest(),
               'restorer_sha256': hashlib.sha256(args.restorer.read_bytes()).hexdigest()}
     (root / 'result.json').write_text(json.dumps(result, indent=2) + '\n')

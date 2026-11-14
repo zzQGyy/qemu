@@ -12,8 +12,17 @@
 #include <string.h>
 #define LP_MAX_HARTS 8
 
-typedef struct { unsigned hart; uint64_t pc, count; } LPMarker;
-typedef struct { unsigned region_id; uint64_t pc, count; } LPTarget;
+typedef struct { unsigned hart; uint64_t pc, count; bool taken_branch; } LPMarker;
+typedef struct {
+    LPMarker marker;
+    uint64_t target;
+    bool valid, marker_eligible;
+} LPBranchTracker;
+typedef struct {
+    unsigned region_id;
+    uint64_t pc, count;
+    bool require_taken_branch;
+} LPTarget;
 typedef enum { LP_TARGET_WAIT, LP_TARGET_HIT, LP_TARGET_MISSED } LPTargetMatch;
 typedef struct LPState LPState;
 typedef void (*LPMarkerFn)(LPState *, const LPMarker *, void *);
@@ -25,6 +34,7 @@ struct LPState {
     uint64_t bb_start[LP_MAX_HARTS], bb_size[LP_MAX_HARTS];
     uint64_t fingerprint, start_fingerprint, region_fingerprint;
     LPMarker last_marker;
+    LPBranchTracker branches[LP_MAX_HARTS];
     uint64_t start_work[LP_MAX_HARTS];
     GHashTable *counts, *bbv, *global_bbv, *bb_inst, *bbids;
     uint64_t next_bbid, region_index;
@@ -49,7 +59,7 @@ static inline LPTargetMatch lp_target_match(const LPTarget *target,
 static inline bool lp_parse_target_line(const char *line, LPTarget *target)
 {
     g_auto(GStrv) raw = NULL;
-    const char *fields[3];
+    const char *fields[4];
     unsigned n = 0;
     char *end = NULL;
     unsigned long long value;
@@ -67,7 +77,7 @@ static inline bool lp_parse_target_line(const char *line, LPTarget *target)
         }
         fields[n++] = raw[i];
     }
-    if (n != G_N_ELEMENTS(fields)) {
+    if (n != 3 && n != 4) {
         return false;
     }
 
@@ -92,6 +102,14 @@ static inline bool lp_parse_target_line(const char *line, LPTarget *target)
             if (!value) return false;
             target->count = value;
             break;
+        }
+    }
+    target->require_taken_branch = false;
+    if (n == 4) {
+        if (!strcmp(fields[3], "taken")) {
+            target->require_taken_branch = true;
+        } else if (strcmp(fields[3], "pc")) {
+            return false;
         }
     }
     return true;
@@ -231,10 +249,62 @@ static inline bool lp_loop_target(uint64_t pc, uint32_t op, uint64_t *target)
     *target = (uint64_t)((int64_t)pc + imm);
     return true;
 }
+static inline bool lp_branch_resolve(LPBranchTracker *tracker,
+                                     uint64_t next_pc, LPMarker *marker)
+{
+    bool taken;
+    if (!tracker->valid) {
+        return false;
+    }
+    taken = next_pc == tracker->target;
+    if (taken && marker) {
+        *marker = tracker->marker;
+        marker->taken_branch = true;
+    }
+    tracker->valid = false;
+    return taken;
+}
+static inline bool lp_branch_arm(LPBranchTracker *tracker, unsigned hart,
+                                 uint64_t pc, uint64_t count, uint32_t op,
+                                 bool marker_eligible)
+{
+    uint64_t target;
+    tracker->valid = lp_loop_target(pc, op, &target);
+    tracker->marker_eligible = marker_eligible;
+    if (!tracker->valid) {
+        return false;
+    }
+    tracker->marker = (LPMarker){
+        .hart = hart, .pc = pc, .count = count, .taken_branch = false,
+    };
+    tracker->target = target;
+    return true;
+}
+static inline void lp_resolve_branch(LPState *s, unsigned hart,
+                                     uint64_t next_pc)
+{
+    LPMarker marker;
+    uint64_t global_work = 0;
+    LPBranchTracker *tracker = &s->branches[hart];
+    if (!lp_branch_resolve(tracker, next_pc, &marker) ||
+        !tracker->marker_eligible) {
+        return;
+    }
+    for (unsigned i = 0; i < s->harts; i++) {
+        global_work += s->region_work[i];
+    }
+    if (s->have_start && global_work >= s->interval) {
+        lp_close(s, marker);
+    }
+    if (s->on_marker) {
+        s->on_marker(s, &marker, s->opaque);
+    }
+}
 static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
                               uint32_t op, bool user)
 {
     g_assert(hart < s->harts);
+    lp_resolve_branch(s, hart, pc);
     bool valid = user && pc >= s->begin && pc < s->end;
     for (unsigned i = 0; valid && i < s->excluded->len; i++) {
         LPRange *r = &g_array_index(s->excluded, LPRange, i);
@@ -244,11 +314,12 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
         s->bb_size[hart] = 0;
         return;
     }
-    LPMarker m = {hart, pc, lp_count(s, pc) + 1};
+    LPMarker m = {
+        .hart = hart, .pc = pc, .count = lp_count(s, pc) + 1,
+        .taken_branch = false,
+    };
     s->last_marker = m;
-    uint64_t loop_target = 0;
     bool marker_range = pc >= s->marker_begin && pc < s->marker_end;
-    bool marker = marker_range && lp_loop_target(pc, op, &loop_target);
     if (!s->have_start) {
         s->start = m; s->start_fingerprint = s->fingerprint;
         s->region_fingerprint = UINT64_C(14695981039346656037);
@@ -275,12 +346,7 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
     for (unsigned h = 0; h < s->harts; h++) {
         global_work += s->region_work[h];
     }
-    if (s->have_start && marker && global_work >= s->interval) {
-        lp_close(s, m);
-    }
-    if (marker && s->on_marker) {
-        s->on_marker(s, &m, s->opaque);
-    }
+    lp_branch_arm(&s->branches[hart], hart, pc, m.count, op, marker_range);
 }
 static inline void lp_finish(LPState *s)
 {

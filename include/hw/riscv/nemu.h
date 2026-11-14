@@ -6,6 +6,7 @@
 #include "hw/core/sysbus.h"
 #include "stdint.h"
 #include "checkpoint/directed_tbs.h"
+#include "checkpoint/looppoint-core.h"
 
 #define NEMU_CPUS_MAX 128
 #define NEMU_CPUS_MIN 1
@@ -84,6 +85,7 @@ typedef struct LoopPointTarget {
     guint region_id;
     uint64_t pc;
     uint64_t count;
+    bool require_taken_branch;
 } LoopPointTarget;
 
 typedef struct sync_info{
@@ -150,9 +152,11 @@ struct NEMUState{
     SimpointInfo_t simpoint_info;
     GPtrArray *looppoint_targets;
     GHashTable *looppoint_pc_counts;
+    LPBranchTracker looppoint_branches[NEMU_CPUS_MAX];
     GMutex looppoint_lock;
     gint looppoint_pending;
     guint looppoint_next;
+    uint64_t looppoint_resume_pc;
     gchar *looppoint_error;
     SyncInfo_t sync_info;
     CheckpointFunc cpt_func;

@@ -4,8 +4,8 @@
 static unsigned regions, markers;
 static uint64_t work0, work1;
 static unsigned start_hart;
-static uint64_t end_pc;
-static bool saw_local_bbv, saw_global_bbv, saw_bb_inst;
+static uint64_t end_pc, end_count;
+static bool saw_local_bbv, saw_global_bbv, saw_bb_inst, end_marker_taken;
 static bool second_region_global_bbv_is_local;
 static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
                       void *opaque)
@@ -18,6 +18,8 @@ static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
     }
     start_hart = a->hart;
     end_pc = b->pc;
+    end_count = b->count;
+    end_marker_taken = b->taken_branch;
     work0 = s->region_work[0];
     work1 = s->region_work[1];
     char local_key[64];
@@ -39,6 +41,7 @@ static void test_all_harts(void)
 {
     regions = markers = 0; work0 = work1 = 0; start_hart = 99;
     end_pc = 0; saw_local_bbv = saw_global_bbv = saw_bb_inst = false;
+    end_marker_taken = false;
     LPState *s = lp_new(2, 4, 0x100, 0x200, 0x100, 0x200,
                         marker_cb, region_cb, NULL);
     lp_observe(s, 0, 0x100, 0x13, true);
@@ -46,14 +49,18 @@ static void test_all_harts(void)
     lp_observe(s, 0, 0x104, 0x13, true);
     lp_observe(s, 1, 0x104, 0x13, true);
     lp_observe(s, 0, 0x108, 0xfe000ce3, true); /* add loop target 0x100 */
+    g_assert_cmpuint(regions, ==, 0);
+    lp_observe(s, 0, 0x100, 0x13, true); /* observed taken branch target */
     g_assert_cmpuint(regions, ==, 1);
     g_assert_cmpuint(start_hart, ==, 0);
     g_assert_cmphex(end_pc, ==, 0x108);
     g_assert_cmpuint(work0, ==, 3);
     g_assert_cmpuint(work1, ==, 2);
     g_assert_cmpuint(s->total_work[1], ==, 2);
-    g_assert_cmpuint(s->region_work[0], ==, 0);
-    g_assert_cmpuint(lp_count(s, 0x100), ==, 2);
+    g_assert_cmpuint(s->region_work[0], ==, 1);
+    g_assert_cmpuint(end_count, ==, 1);
+    g_assert_true(end_marker_taken);
+    g_assert_cmpuint(lp_count(s, 0x100), ==, 3);
     g_assert_true(saw_local_bbv);
     g_assert_true(saw_global_bbv);
     g_assert_true(saw_bb_inst);
@@ -78,9 +85,23 @@ static void test_global_bbv_resets_at_region_boundary(void)
     lp_observe(s, 0, 0x100, 0x13, true);
     lp_observe(s, 0, 0x108, 0xfe000ce3, true);
     lp_observe(s, 0, 0x100, 0x13, true);
+    lp_observe(s, 0, 0x100, 0x13, true);
     lp_observe(s, 0, 0x108, 0xfe000ce3, true);
+    lp_observe(s, 0, 0x100, 0x13, true);
     g_assert_cmpuint(regions, ==, 2);
     g_assert_true(second_region_global_bbv_is_local);
+    lp_free(s);
+}
+static void test_not_taken_backward_branch_does_not_close_region(void)
+{
+    regions = 0;
+    LPState *s = lp_new(2, 3, 0x100, 0x200, 0x100, 0x200,
+                        NULL, region_cb, NULL);
+    lp_observe(s, 0, 0x100, 0x13, true);
+    lp_observe(s, 0, 0x104, 0x13, true);
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true);
+    lp_observe(s, 0, 0x10c, 0x13, true); /* fallthrough: not taken */
+    g_assert_cmpuint(regions, ==, 0);
     lp_free(s);
 }
 static void test_target_parser_preserves_hart_identity(void)
@@ -90,6 +111,11 @@ static void test_target_parser_preserves_hart_identity(void)
     g_assert_cmpuint(target.region_id, ==, 7);
     g_assert_cmphex(target.pc, ==, 0x108);
     g_assert_cmpuint(target.count, ==, 12);
+    g_assert_false(target.require_taken_branch);
+    g_assert_true(lp_parse_target_line("7\t0x108\t12\ttaken", &target));
+    g_assert_true(target.require_taken_branch);
+    g_assert_true(lp_parse_target_line("7\t0x108\t12\tpc", &target));
+    g_assert_false(target.require_taken_branch);
     g_assert_false(lp_parse_target_line("7\t0x108\t0", &target));
     g_assert_false(lp_parse_target_line("7\t0xGG\t12", &target));
     g_assert_false(lp_parse_target_line("7\t0x108\t12\textra", &target));
@@ -160,6 +186,8 @@ int main(int argc, char **argv)
                     test_same_marker_pc_has_global_counts);
     g_test_add_func("/looppoint/global-bbv-region-reset",
                     test_global_bbv_resets_at_region_boundary);
+    g_test_add_func("/looppoint/not-taken-branch",
+                    test_not_taken_backward_branch_does_not_close_region);
     g_test_add_func("/looppoint/target-parser",
                     test_target_parser_preserves_hart_identity);
     g_test_add_func("/looppoint/exact-target-count",
