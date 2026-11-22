@@ -23,7 +23,10 @@ static FILE *loop_bodies_file;
 static char *target_dir, *workload, *loop_marker_path, *excluded_work_pcs_path;
 static uint64_t interval, app_begin, app_end, marker_begin, marker_end;
 static unsigned expected_harts;
+static bool gem5_backedge_mode;
 static uint64_t profiled_work[LP_MAX_HARTS], profiled_raw_work[LP_MAX_HARTS];
+static struct qemu_plugin_register *priv_registers[LP_MAX_HARTS];
+static GByteArray *priv_values[LP_MAX_HARTS];
 
 static bool parse_u64(const char *s, uint64_t *out)
 {
@@ -42,15 +45,22 @@ static void on_marker(LPState *s, const LPMarker *m, void *opaque)
         return;
     }
     fprintf(loops_file,
-            "{\"hart\":%u,\"header_pc\":\"0x%" PRIx64
+            "{\"hart\":%u,\"boundary_pc\":\"0x%" PRIx64
+            "\",\"boundary_count\":%" PRIu64
+            ",\"boundary_mode\":\"%s\",\"header_pc\":\"0x%" PRIx64
             "\",\"header_count\":%" PRIu64
             ",\"branch_pc\":\"0x%" PRIx64
             "\",\"branch_count\":%" PRIu64
-            ",\"iteration\":%" PRIu64
+            ",\"target_pc\":\"0x%" PRIx64 "\","
+            "\"iteration\":%" PRIu64
             ",\"iteration_work\":%" PRIu64
             ",\"has_load\":%s,\"has_compute\":%s"
             ",\"has_side_effect\":%s,\"has_atomic\":%s}\n",
-            m->hart, m->pc, m->count, m->branch_pc, m->branch_count,
+            m->hart, m->pc, m->count,
+            s->gem5_backedge_mode ? "gem5-backedge" : "selected",
+            m->target_pc ? m->target_pc : m->pc,
+            m->target_count ? m->target_count : m->count,
+            m->branch_pc, m->branch_count, m->target_pc,
             m->iteration_index, m->iteration_work,
             m->iteration_has_load ? "true" : "false",
             m->iteration_has_compute ? "true" : "false",
@@ -67,6 +77,7 @@ static gint compare_string_ptr(gconstpointer a, gconstpointer b)
 static void on_region(LPState *s, const LPMarker *begin,
                       const LPMarker *end, void *opaque)
 {
+    (void)opaque;
     GHashTableIter iter;
     gpointer key, value;
     uint64_t work[LP_MAX_HARTS];
@@ -84,16 +95,24 @@ static void on_region(LPState *s, const LPMarker *begin,
     }
     g_ptr_array_sort(features, compare_string_ptr);
     fprintf(regions_file,
-            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\"},"
-            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\"},"
+            "{\"type\":\"region\",\"index\":%" PRIu64 ",\"boundary_mode\":\"%s\","
+            "\"start\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\",\"header_pc\":\"0x%" PRIx64 "\",\"header_count\":\"%" PRIu64 "\"},"
+            "\"end\":{\"hart\":%u,\"pc\":\"0x%" PRIx64 "\",\"count\":\"%" PRIu64 "\",\"kind\":\"%s\",\"branch_pc\":\"0x%" PRIx64 "\",\"branch_count\":\"%" PRIu64 "\",\"header_pc\":\"0x%" PRIx64 "\",\"header_count\":\"%" PRIu64 "\"},"
             "\"work\":[%" PRIu64 ",%" PRIu64 "],\"raw_work\":[%" PRIu64 ",%" PRIu64 "],"
             "\"excluded_work\":[%" PRIu64 ",%" PRIu64 "],\"fingerprint\":\"%" PRIx64 "\",\"bbv\":{",
-            s->region_index, begin->hart, begin->pc, begin->count,
-            begin->taken_branch ? "taken" : "pc",
+            s->region_index, s->gem5_backedge_mode ? "gem5-backedge" : "selected",
+            begin->hart, begin->pc, begin->count,
+            s->gem5_backedge_mode && begin->branch_pc_boundary ? "pc" :
+                (begin->taken_branch ? "taken" : "pc"),
             begin->branch_pc, begin->branch_count,
+            begin->target_pc ? begin->target_pc : begin->pc,
+            begin->target_count ? begin->target_count : begin->count,
             end->hart, end->pc, end->count,
-            end->taken_branch ? "taken" : "pc",
+            s->gem5_backedge_mode && end->branch_pc_boundary ? "pc" :
+                (end->taken_branch ? "taken" : "pc"),
             end->branch_pc, end->branch_count,
+            end->target_pc ? end->target_pc : end->pc,
+            end->target_count ? end->target_count : end->count,
             work[0], work[1], raw_work[0], raw_work[1],
             raw_work[0] - work[0], raw_work[1] - work[1],
             s->region_fingerprint);
@@ -147,16 +166,69 @@ static void on_region(LPState *s, const LPMarker *begin,
     s->region_index++;
     fflush(regions_file); g_ptr_array_free(features, true);
 }
+static void vcpu_init(unsigned int vcpu, void *userdata)
+{
+    (void)userdata;
+    if (vcpu >= expected_harts || vcpu >= LP_MAX_HARTS) {
+        return;
+    }
+
+    GArray *registers = qemu_plugin_get_registers();
+    for (guint i = 0; i < registers->len; i++) {
+        qemu_plugin_reg_descriptor *reg =
+            &g_array_index(registers, qemu_plugin_reg_descriptor, i);
+        if (!g_strcmp0(reg->name, "priv")) {
+            priv_registers[vcpu] = reg->handle;
+            break;
+        }
+    }
+    g_array_free(registers, TRUE);
+
+    if (priv_registers[vcpu]) {
+        priv_values[vcpu] = g_byte_array_new();
+    } else {
+        fprintf(stderr,
+                "looppoint: vCPU %u has no RISC-V privilege register; "
+                "its instructions will not be counted\n", vcpu);
+    }
+}
+
+static bool vcpu_is_user_mode(unsigned int vcpu)
+{
+    GByteArray *value;
+    uint64_t privilege = 0;
+
+    if (vcpu >= LP_MAX_HARTS || !priv_registers[vcpu] ||
+        !priv_values[vcpu]) {
+        return false;
+    }
+
+    value = priv_values[vcpu];
+    g_byte_array_set_size(value, 0);
+    if (!qemu_plugin_read_register(priv_registers[vcpu], value) ||
+        value->len == 0 || value->len > sizeof(privilege)) {
+        return false;
+    }
+    for (guint i = 0; i < value->len; i++) {
+        privilege |= (uint64_t)value->data[i] << (i * 8);
+    }
+
+    /* RISC-V GDB's priv register stores privilege in bits [1:0]. */
+    return (privilege & 0x3) == 0;
+}
+
 static void instruction_exec(unsigned int vcpu, void *udata)
 {
     LPInsn *insn = udata;
     if (vcpu >= expected_harts || insn->pc < app_begin || insn->pc >= app_end) return;
+    bool user_mode = vcpu_is_user_mode(vcpu);
     g_mutex_lock(&lock);
-    lp_observe(state, vcpu, insn->pc, insn->op, true);
+    lp_observe(state, vcpu, insn->pc, insn->op, user_mode);
     g_mutex_unlock(&lock);
 }
 static void tb_translate(struct qemu_plugin_tb *tb, void *userdata)
 {
+    (void)userdata;
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
         struct qemu_plugin_insn *qi = qemu_plugin_tb_get_insn(tb, i);
         LPInsn *x = g_new0(LPInsn, 1);
@@ -174,7 +246,7 @@ static void tb_translate(struct qemu_plugin_tb *tb, void *userdata)
         g_mutex_lock(&lock);
         g_ptr_array_add(instructions, x);
         qemu_plugin_register_vcpu_insn_exec_cb(qi, instruction_exec,
-                                                QEMU_PLUGIN_CB_NO_REGS, x);
+                                                QEMU_PLUGIN_CB_R_REGS, x);
         g_mutex_unlock(&lock);
     }
 }
@@ -233,6 +305,10 @@ static void at_exit(void *userdata)
     g_mutex_unlock(&lock);
     if (state) { lp_free(state); state = NULL; }
     if (instructions) { g_ptr_array_free(instructions, true); instructions = NULL; }
+    for (unsigned h = 0; h < LP_MAX_HARTS; h++) {
+        g_clear_pointer(&priv_values[h], g_byte_array_unref);
+        priv_registers[h] = NULL;
+    }
     g_mutex_clear(&lock);
 }
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
@@ -242,6 +318,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     uint64_t harts = info->system.max_vcpus;
     const uint64_t qemu_harts = info->system.max_vcpus;
     target_dir = NULL; workload = NULL;
+    gem5_backedge_mode = false;
     GPtrArray *exclude_ranges = g_ptr_array_new_with_free_func(g_free);
     for (int i = 0; i < argc; i++) {
         g_auto(GStrv) kv = g_strsplit(argv[i], "=", 2);
@@ -255,6 +332,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         else if (!strcmp(kv[0], "marker-begin") && parse_u64(kv[1], &marker_begin)) {}
         else if (!strcmp(kv[0], "marker-end") && parse_u64(kv[1], &marker_end)) {}
         else if (!strcmp(kv[0], "harts") && parse_u64(kv[1], &harts)) {}
+        else if (!strcmp(kv[0], "boundary-mode") &&
+                 !strcmp(kv[1], "gem5-backedge")) gem5_backedge_mode = true;
+        else if (!strcmp(kv[0], "boundary-mode") &&
+                 !strcmp(kv[1], "selected")) gem5_backedge_mode = false;
         else if (!strcmp(kv[0], "loop-markers")) loop_marker_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "exclude-work-pcs")) excluded_work_pcs_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "exclude")) g_ptr_array_add(exclude_ranges, g_strdup(kv[1]));
@@ -264,9 +345,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     expected_harts = harts;
     if (!target_dir || !workload || !interval || !app_begin || app_end <= app_begin ||
         !marker_begin || marker_end <= marker_begin || harts != 2 ||
-        qemu_harts != harts || !info->system_emulation ||
+        !info->system_emulation || qemu_harts != harts ||
         !g_str_has_prefix(info->target_name, "riscv")) {
         fprintf(stderr, "looppoint: require system RISC-V, two harts, target/workload, interval and valid app/marker ranges\n"); return -1;
+    }
+    if (gem5_backedge_mode && loop_marker_path) {
+        fprintf(stderr, "looppoint: gem5-backedge mode discovers candidates dynamically; do not pass loop-markers\n");
+        return -1;
     }
     if (g_mkdir_with_parents(target_dir, 0775)) return -1;
     char *p = g_build_filename(target_dir, "looppoint-regions.jsonl", NULL);
@@ -281,6 +366,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     expected_harts = harts;
     state = lp_new(harts, interval, app_begin, app_end, marker_begin, marker_end,
                    on_marker, on_region, NULL);
+    lp_set_gem5_backedge_mode(state, gem5_backedge_mode);
     if (loop_marker_path) {
         g_autofree char *marker_text = NULL;
         gsize marker_length = 0;
@@ -342,11 +428,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     instructions = g_ptr_array_new_with_free_func(g_free);
     g_mutex_init(&lock);
     plugin_id = id;
+    qemu_plugin_register_vcpu_init_cb(id, vcpu_init, NULL);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_translate, NULL);
     qemu_plugin_register_atexit_cb(id, at_exit, NULL);
     fprintf(regions_file,
-            "{\"type\":\"profile\",\"workload\":\"%s\",\"harts\":%u,\"interval\":%" PRIu64 ",\"app_begin\":\"0x%" PRIx64 "\",\"app_end\":\"0x%" PRIx64 "\",\"marker_begin\":\"0x%" PRIx64 "\",\"marker_end\":\"0x%" PRIx64 "\"}\n",
-            workload, expected_harts, interval, app_begin, app_end, marker_begin, marker_end);
+            "{\"type\":\"profile\",\"workload\":\"%s\",\"harts\":%u,\"interval\":%" PRIu64 ",\"app_begin\":\"0x%" PRIx64 "\",\"app_end\":\"0x%" PRIx64 "\",\"marker_begin\":\"0x%" PRIx64 "\",\"marker_end\":\"0x%" PRIx64 "\",\"privilege_filter\":\"riscv-user-mode\",\"boundary_mode\":\"%s\"}\n",
+            workload, expected_harts, interval, app_begin, app_end, marker_begin,
+            marker_end, gem5_backedge_mode ? "gem5-backedge" : "selected");
     fprintf(stderr, "looppoint: enabled workload=%s harts=%u interval=%" PRIu64 " app=[0x%" PRIx64 ",0x%" PRIx64 ") markers=[0x%" PRIx64 ",0x%" PRIx64 ")\n",
             workload, expected_harts, interval, app_begin, app_end, marker_begin, marker_end);
     return 0;

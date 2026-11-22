@@ -5,6 +5,7 @@ static unsigned regions, markers;
 static uint64_t work0, work1;
 static unsigned start_hart;
 static uint64_t end_pc, end_count, end_branch_pc, end_branch_count;
+static uint64_t end_target_pc;
 static bool saw_local_bbv, saw_global_bbv, saw_bb_inst, end_marker_taken;
 static bool second_region_global_bbv_is_local;
 static uint64_t observed_loop_iterations, observed_loop_work;
@@ -24,6 +25,7 @@ static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
     end_count = b->count;
     end_branch_pc = b->branch_pc;
     end_branch_count = b->branch_count;
+    end_target_pc = b->target_pc;
     end_marker_taken = b->taken_branch;
     work0 = s->region_work[0];
     work1 = s->region_work[1];
@@ -121,6 +123,47 @@ static void test_not_taken_backward_branch_does_not_close_region(void)
     lp_observe(s, 0, 0x108, 0xfe000ce3, true);
     lp_observe(s, 0, 0x10c, 0x13, true); /* fallthrough: not taken */
     g_assert_cmpuint(regions, ==, 0);
+    lp_free(s);
+}
+static void test_gem5_backedge_mode_exports_branch_pc_count(void)
+{
+    regions = 0;
+    end_pc = end_count = end_branch_pc = end_branch_count = end_target_pc = 0;
+    end_marker_taken = false;
+    LPState *s = lp_new(2, 2, 0x100, 0x200, 0x100, 0x200,
+                        NULL, region_cb, NULL);
+    lp_set_gem5_backedge_mode(s, true);
+    lp_observe(s, 0, 0x100, 0x00150513, true);
+    lp_observe(s, 0, 0x104, 0x00053503, true);
+    lp_observe(s, 0, 0x108, 0xfe000ce3, true); /* back edge to 0x100 */
+    g_assert_cmpuint(regions, ==, 0);
+    lp_observe(s, 0, 0x100, 0x00150513, true); /* resolves taken edge */
+    g_assert_cmpuint(regions, ==, 1);
+    g_assert_cmphex(end_pc, ==, 0x108);
+    g_assert_cmpuint(end_count, ==, 1);
+    g_assert_cmphex(end_branch_pc, ==, 0x108);
+    g_assert_cmpuint(end_branch_count, ==, 1);
+    g_assert_cmphex(end_target_pc, ==, 0x100);
+    g_assert_true(end_marker_taken);
+    lp_free(s);
+}
+static void test_gem5_backedge_mode_ignores_forward_and_not_taken_branches(void)
+{
+    regions = 0;
+    LPState *s = lp_new(2, 1, 0x100, 0x200, 0x100, 0x200,
+                        NULL, region_cb, NULL);
+    lp_set_gem5_backedge_mode(s, true);
+    lp_observe(s, 0, 0x100, 0x00150513, true);
+    lp_observe(s, 0, 0x104, 0x00050463, true); /* forward branch */
+    lp_observe(s, 0, 0x110, 0x13, true);
+    lp_observe(s, 0, 0x114, 0xfe000ce3, true); /* backward, not taken */
+    lp_observe(s, 0, 0x118, 0x13, true);       /* fallthrough */
+    g_assert_cmpuint(regions, ==, 0);
+    lp_observe(s, 0, 0x11c, 0x13, true);
+    lp_observe(s, 0, 0x120, 0xfe000ce3, true); /* back edge to 0x118 */
+    lp_observe(s, 0, 0x118, 0x13, true);       /* resolves taken edge */
+    g_assert_cmpuint(regions, ==, 1);
+    g_assert_cmphex(end_pc, ==, 0x120);
     lp_free(s);
 }
 static void test_unselected_loop_does_not_close_region(void)
@@ -257,6 +300,10 @@ int main(int argc, char **argv)
                     test_global_bbv_resets_at_region_boundary);
     g_test_add_func("/looppoint/not-taken-branch",
                     test_not_taken_backward_branch_does_not_close_region);
+    g_test_add_func("/looppoint/gem5-backedge-boundary",
+                    test_gem5_backedge_mode_exports_branch_pc_count);
+    g_test_add_func("/looppoint/gem5-backedge-filter",
+                    test_gem5_backedge_mode_ignores_forward_and_not_taken_branches);
     g_test_add_func("/looppoint/unselected-loop",
                     test_unselected_loop_does_not_close_region);
     g_test_add_func("/looppoint/loop-iteration-trace",
