@@ -174,6 +174,8 @@ struct NEMUState{
     char* gcpt_memory;
 
     DeviceState *irqchip[NEMU_CPUS_MAX];
+
+    bool keep_guest_timer_interrupts;
 };
 
 

@@ -32,7 +32,7 @@ def run(command,work,prefix):
         return proc.wait()
 
 
-def one(root,workload,rid,marker,checkpoint_tcg='single'):
+def one(root,workload,rid,marker,checkpoint_tcg='single',firmware_root=PIPELINE/'images'):
     work=root/'checkpoints'/workload/rid
     work.mkdir(parents=True,exist_ok=False)
     target=work/'target.tsv'
@@ -41,7 +41,7 @@ def one(root,workload,rid,marker,checkpoint_tcg='single'):
         'boundary_mode':'loop-header','target_conversion':'none','checkpoint_tcg':checkpoint_tcg,
         'qemu_sha256':gen.sha256(gen.QEMU),'restorer_sha256':gen.sha256(gen.RESTORER)})
     start=time.time()
-    cmd=qemu_checkpoint_command(gen.QEMU,PIPELINE/'images'/workload/'firmware.bin',target,
+    cmd=qemu_checkpoint_command(gen.QEMU,Path(firmware_root)/workload/'firmware.bin',target,
                                work/'generated',f'splash2-{workload}','looppoint',work/'generate.uart',2)
     cmd=[f'tcg,thread={checkpoint_tcg}' if x=='tcg,thread=multi' else x for x in cmd]
     rc=run(cmd,work,'generate')
@@ -64,10 +64,11 @@ def one(root,workload,rid,marker,checkpoint_tcg='single'):
     qout=(work/'restore.out').read_text(errors='replace')
     normal=f'SPLASH_EXIT workload={workload} wait_status=0' in uart
     good='Hit GOOD TRAP' in qout and 'Hit BAD TRAP' not in qout
-    result={'status':'NORMAL_EXIT_PASS' if rc==0 and normal and good else 'FAIL',
+    output_oracle='PASSED: All keys in place.' in uart
+    result={'status':'OUTPUT_ORACLE_PASS' if rc==0 and normal and good and output_oracle else 'NORMAL_EXIT_PASS' if rc==0 and normal and good else 'FAIL',
             'checkpoint_region':rid,'checkpoint':str(cp),'W':marker,'returncode':rc,
             'normal_exit':normal,'good_trap':good,'wall_seconds':time.time()-start,
-            'numeric_output_equivalence_validated':False,'performance_accuracy_validated':False}
+            'numeric_output_equivalence_validated':output_oracle,'correctness_oracle_status':'PASS' if output_oracle else 'NOT_AVAILABLE','performance_accuracy_validated':False}
     write(work/'restore-result.json',result)
     print(json.dumps(result),flush=True)
     return result
@@ -80,6 +81,7 @@ def main():
     p.add_argument('--workload',default='ocean_cp')
     p.add_argument('--restorer',type=Path,default=gen.RESTORER)
     p.add_argument('--checkpoint-tcg',choices=('single','multi'),default='single')
+    p.add_argument('--firmware-root',type=Path,default=PIPELINE/'images',help='optional matching firmware tree for rebuilt workloads')
     args=p.parse_args();root=args.root.resolve();workload=args.workload;gen.RESTORER=args.restorer.resolve()
     summary=json.loads((root/'clusters'/workload/'summary.json').read_text())
     if not summary.get('all_wse_plain_header_pc_count'):
@@ -109,7 +111,7 @@ def main():
     results=[]
     def limited_one(rid,marker):
         with capacity_slot(os.environ.get('LP_CHECKPOINT_SLOT_DIR'),int(os.environ.get('LP_CHECKPOINT_SLOTS','8'))):
-            return one(root,workload,rid,marker,args.checkpoint_tcg)
+            return one(root,workload,rid,marker,args.checkpoint_tcg,args.firmware_root)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures={pool.submit(limited_one,rid,m):rid for rid,m in targets.items()}
         for future in as_completed(futures):

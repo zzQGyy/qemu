@@ -1,0 +1,9 @@
+# Independent dynamic loop validation
+
+User approved keeping cumulative boundary drift unchanged and fixing the dynamic loop-validation blind spot. Static compiler analysis must retain loop structure and a supported/unsupported conclusion. Dynamic audit must inventory every observed SCFG/DCFG loop independently of static polling admission; UNKNOWN/KEEP is not a compute proof or a completed semantic check.
+
+Implement deterministic all-loop coverage, per-loop exclusive work/entries/backedges, repeated-run variation attribution and a targeted probe request. Exclude child-owned blocks from parent attribution and retain explicit raw/proxy/exact population labels. Variable compute must never be auto-filtered. Static-rejected material unexplained loops become REQUIRES_DYNAMIC_REVIEW/KEEP. Record capture PASS separately from semantic coverage and gate unresolved findings before claiming map completeness.
+
+Add a passive, separate targeted QEMU probe for flagged loops: request-generated PC membership, enter/exit, changing memory/address/value observations and external publication, with explicit limits/completeness. Run Volrend from script-generated findings (no manual PC labels); verify that the queue scan is discovered and captured despite absence from static poll candidates. Only established semantic proofs may generate FILTER; this task must not invent a wait classification for unsupported search loops.
+
+Integrate audit artifacts into refinement and a post-apply audit CLI so residual work can be attributed from exact filtered whole-ROI BBVs. Validate with synthetic regressions: static-rejected variable loop discovered, nested loops not double counted, variable compute retained, stable UNKNOWN not called compute, missing metadata rejected, multi-entry diagnostics retained, and real Volrend attribution/probe execution. Update full-validation skill and receipts; preserve historical data and current boundary selector bytes.

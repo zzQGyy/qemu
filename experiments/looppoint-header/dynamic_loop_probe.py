@@ -1,0 +1,77 @@
+"""Prepare and validate passive diagnostics for independently discovered loops.
+
+This module never promotes a probe to FILTER. It verifies capture coverage and
+exposes concrete memory and publication behavior for subsequent semantic rules.
+"""
+from collections import defaultdict
+
+
+def prepare_request(request,scfg):
+    if request.get('binary_sha256')!=scfg.get('binary_sha256'):raise ValueError('probe/SCFG hash mismatch')
+    if request.get('mode')!='READ_ONLY_DYNAMIC_REVIEW' or request.get('map_generation_allowed') is not False:
+        raise ValueError('probe must be read-only')
+    instructions={pc for n in scfg['nodes'] for pc in n['instruction_pcs']};used=set();ids=set();lines=[]
+    for loop in request.get('loops',[]):
+        if loop.get('decision')!='KEEP':raise ValueError('diagnostic probe decision must remain KEEP')
+        pid=loop['probe_id']
+        if type(pid) is not int or pid<1 or pid in ids:raise ValueError('invalid probe id')
+        ids.add(pid);pcs=loop['instruction_pcs']
+        if not pcs or loop['header'] not in pcs or any(pc not in instructions or pc in used for pc in pcs):
+            raise ValueError('unknown or overlapping probe instruction')
+        for pc in pcs:used.add(pc);lines.append(f'{pc}\t{pid}\n')
+    return ''.join(lines)
+
+
+def validate_capture(events,request):
+    requested={x['probe_id']:x for x in request['loops']};groups={};publications={};footer=None;seq=0
+    memory=defaultdict(lambda:defaultdict(set));stats=defaultdict(lambda:defaultdict(int));own_writes=defaultdict(set)
+    for event in events:
+        kind=event['event']
+        if kind=='COMPLETE':
+            if footer is not None:raise ValueError('duplicate probe completion')
+            footer=event;continue
+        if type(event.get('seq')) is not int or event['seq']<=seq:raise ValueError('invalid probe event ordering')
+        seq=event['seq']
+        if kind=='PROBE_WRITE':publications[seq]=event;continue
+        if not kind.startswith('PROBE_'):continue
+        pid=event.get('probe_id')
+        if pid not in requested:raise ValueError('unrequested probe event')
+        thread=event.get('thread_id');episode=event.get('episode');key=(pid,thread,episode)
+        if not thread or type(episode) is not int or episode<1:raise ValueError('probe identity missing')
+        if kind=='PROBE_ENTER':
+            if key in groups:raise ValueError('duplicate probe entry')
+            groups[key]={'entry':seq,'exit':None};stats[pid]['episodes']+=1;continue
+        if key not in groups:raise ValueError('probe event without entry')
+        if kind=='PROBE_EXIT':
+            if groups[key]['exit'] is not None:raise ValueError('duplicate probe exit')
+            groups[key]['exit']=seq;stats[pid]['exits']+=1;continue
+        if groups[key]['exit'] is not None:raise ValueError('probe event after exit')
+        if event.get('pc') not in requested[pid]['instruction_pcs']:raise ValueError('probe PC outside requested loop')
+        if kind=='PROBE_READ':
+            memory[pid][event['pc']].add(event['address']);stats[pid]['read_observations']+=1
+            w=publications.get(event.get('writer_seq'))
+            if (w and w['thread_id']!=thread and w['address']==event['address'] and w['value']==event['value'] and
+                w['size']==event['size'] and groups[key]['entry']<w['seq']<seq and
+                event.get('writer_thread_id')==w['thread_id'] and event.get('writer_pc')==w['pc']):
+                stats[pid]['peer_publication_reads']+=1
+        elif kind=='PROBE_STORE':own_writes[pid].add(event['pc']);stats[pid]['own_store_observations']+=1
+        elif kind=='PROBE_TEST':stats[pid]['predicate_observations']+=1
+        else:raise ValueError('unknown probe event')
+    if not footer or not footer.get('roi_end_seen') or footer.get('missing_registers') or footer.get('call_stack_diagnostics',0) or footer.get('probe_dropped_events',0):
+        raise ValueError('incomplete probe capture')
+    if footer.get('open_probe_episodes',0) or any(g['exit'] is None for g in groups.values()):raise ValueError('open probe episode')
+    loops=[]
+    for pid,spec in requested.items():
+        status='CAPTURED_FOR_REVIEW' if stats[pid]['episodes'] else 'NOT_EXECUTED'
+        loops.append({'probe_id':pid,'loop_id':spec['loop_id'],'header':spec['header'],'function':spec.get('function'),
+            'status':status,'decision':'KEEP','semantic_classification':'NOT_ESTABLISHED_BY_PROBE',
+            'episodes':stats[pid]['episodes'],'exits':stats[pid]['exits'],
+            'distinct_read_addresses':len(set().union(*memory[pid].values())) if memory[pid] else 0,
+            'addresses_per_read_pc':{pc:sorted(addresses) for pc,addresses in memory[pid].items()},
+            'read_observations':stats[pid]['read_observations'],'peer_publication_reads':stats[pid]['peer_publication_reads'],
+            'predicate_observations':stats[pid]['predicate_observations'],'own_store_observations':stats[pid]['own_store_observations'],
+            'store_pcs':sorted(own_writes[pid]),'next_action':'Apply a supported semantic rule or keep unresolved; this report does not admit FILTER.'})
+    return {'status':'PROBE_CAPTURE_PASS','binary_sha256':request['binary_sha256'],'loops':loops,
+        'map_generation_allowed':False,'semantic_coverage_complete':False,
+        'limits':['Peer publication/read correlation does not prove every iteration is synchronization.',
+                  'No successful task or application-output equivalence is inferred from diagnostic events.']}

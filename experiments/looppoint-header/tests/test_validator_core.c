@@ -23,6 +23,15 @@ int main(void) {
     reset();starget=2;observe(0,&s,true);observe(1,&x,true);observe(1,&x,false);observe(1,&s,true);observe(0,&x,true);observe(0,&e,true);
     assert(warmup_work[0]==1&&warmup_work[1]==0&&warmup_raw[1]==1);
     assert(work[1]==1&&raw_work[0]==1&&work[0]==0);
+    reset();boot_roi_begin=0x120;boot_roi_started=false;
+    Instruction roi={0x120,0x120,false};
+    observe(0,&s,true);observe(1,&e,true);
+    assert(!seen_s&&!seen_e&&scount==0&&ecount==0);
+    observe(0,&roi,true);observe(1,&s,true);observe(0,&e,true);
+    assert(boot_roi_started&&seen_s&&seen_e&&!order_error);
+    reset();boot_roi_begin=0;boot_roi_started=true;host_timing=true;
+    observe(0,&s,true);observe(1,&e,true);
+    assert(host_time_ok&&host_wall_end_ns>=host_wall_start_ns&&host_cpu_end_ns>=host_cpu_start_ns);
     puts("PASS: E-before-S rejection, [S,E) counting, exclusion, privilege, same-PC global ordering and ROI fence");
     return 0;
 }

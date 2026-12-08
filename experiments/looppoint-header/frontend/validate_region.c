@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef VALIDATION_TEST
 #include <qemu-plugin.h>
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
@@ -23,6 +24,15 @@ static uint64_t work[2], raw_work[2], warmup_work[2], warmup_raw[2], unmapped;
 static bool seen_s, seen_e, order_error, measuring, roi_finished, privilege_ok[2];
 static Event events[2];
 static unsigned n_events;
+static uint64_t boot_roi_begin;
+static bool boot_roi_started = true, host_timing, host_time_ok = true;
+static uint64_t host_wall_start_ns, host_wall_end_ns, host_cpu_start_ns, host_cpu_end_ns;
+
+static uint64_t host_now_ns(clockid_t clock) {
+    struct timespec value;
+    if (clock_gettime(clock, &value)) { host_time_ok=false; return 0; }
+    return (uint64_t)value.tv_sec*UINT64_C(1000000000)+(uint64_t)value.tv_nsec;
+}
 
 static void add(GHashTable *table,unsigned hart,uint64_t pc) {
     char key[64];g_snprintf(key,sizeof(key),"hart%u:0x%"PRIx64,hart,pc);
@@ -31,6 +41,11 @@ static void add(GHashTable *table,unsigned hart,uint64_t pc) {
 }
 static void record(char kind,unsigned hart,uint64_t count) {
     if(n_events<2)events[n_events++]=(Event){kind,hart,count};
+    if (host_timing) {
+        uint64_t wall=host_now_ns(CLOCK_MONOTONIC), cpu=host_now_ns(CLOCK_PROCESS_CPUTIME_ID);
+        if(kind=='S'){host_wall_start_ns=wall;host_cpu_start_ns=cpu;}
+        else {host_wall_end_ns=wall;host_cpu_end_ns=cpu;}
+    }
 }
 static void log_phase(const char *phase,const uint64_t *effective,const uint64_t *raw) {
 #ifndef VALIDATION_TEST
@@ -44,6 +59,10 @@ static void observe(unsigned hart,Instruction *insn,bool user) {
     if(hart>=2||!user)return;
     uint64_t pc=insn->pc;
     if(roi_finished||pc<app_begin||pc>=app_end)return;
+    if (!boot_roi_started) {
+        if(pc!=boot_roi_begin)return;
+        boot_roi_started=true;
+    }
     if(pc==spc)scount++;
     if(pc==epc)ecount++;
     if(!seen_s&&pc==spc&&scount==starget) {
@@ -77,6 +96,14 @@ static void init_vectors(void) {
 
 #ifndef VALIDATION_TEST
 static FILE *output;
+static char *validation_scope_dir;
+#define LP_MAX_HARTS 2
+#define LP_SCOPE_WORK() (work[0]+work[1]+warmup_work[0]+warmup_work[1])
+#define LP_SCOPE_BARRIER(pc, generation, hart) ((void)(pc),(void)(generation),(void)(hart))
+#define LP_SCOPE_ROI_ACTIVE (!roi_finished)
+#define LP_SCOPE_ROI_DONE roi_finished
+#define LP_SCOPE_TARGET_DIR validation_scope_dir
+#include "sync_context.h"
 static struct qemu_plugin_register *priv[2];
 static GByteArray *privbuf[2];
 static uint64_t number(const char *text) {
@@ -114,6 +141,7 @@ static void vcpu_init(unsigned hart,void *unused) {
         qemu_plugin_reg_descriptor *r=&g_array_index(regs,qemu_plugin_reg_descriptor,i);
         if(!strcmp(r->name,"priv")){priv[hart]=r->handle;break;}
     }
+    scope_register_init(hart,regs);
     g_array_free(regs,TRUE);privbuf[hart]=g_byte_array_new();privilege_ok[hart]=priv[hart]!=NULL;
 }
 static void exec(unsigned hart,void *data) {
@@ -123,7 +151,11 @@ static void exec(unsigned hart,void *data) {
         g_mutex_lock(&mutex);privilege_ok[hart]=false;g_mutex_unlock(&mutex);return;
     }
     bool user=(b->data[0]&3)==0;
-    g_mutex_lock(&mutex);observe(hart,data,user);g_mutex_unlock(&mutex);
+    g_mutex_lock(&mutex);
+    Instruction observed=*(Instruction *)data;
+    current_sync_context=user ? scope_observe(hart,observed.pc) : false;
+    observed.excluded |= sync_context_apply && current_sync_context;
+    observe(hart,&observed,user);g_mutex_unlock(&mutex);
 }
 static void translate(struct qemu_plugin_tb *tb,void *unused) {
     (void)unused;
@@ -145,10 +177,17 @@ static void print_vector(const char *name,GHashTable *table) {
 }
 static void finish(void *unused) {
     (void)unused;g_mutex_lock(&mutex);
-    fprintf(output,"{\"schema_version\":1,\"start_pc\":%"PRIu64",\"end_pc\":%"PRIu64",\"start_target\":%"PRIu64",\"end_target\":%"PRIu64",",spc,epc,starget,etarget);
+    scope_close();
+    bool time_valid=host_timing&&host_time_ok&&seen_s&&seen_e&&!order_error&&host_wall_end_ns>=host_wall_start_ns&&host_cpu_end_ns>=host_cpu_start_ns;
+    fprintf(output,"{\"host_timing\":{\"available\":%s,\"scope\":\"S-to-E host elapsed and process CPU nanoseconds; not target cycles\",\"wall_ns\":",time_valid?"true":"false");
+    if(time_valid)fprintf(output,"%"PRIu64,host_wall_end_ns-host_wall_start_ns);else fprintf(output,"null");
+    fprintf(output,",\"process_cpu_ns\":");
+    if(time_valid)fprintf(output,"%"PRIu64,host_cpu_end_ns-host_cpu_start_ns);else fprintf(output,"null");
+    fprintf(output,"},");
+    fprintf(output,"\"schema_version\":1,\"start_pc\":%"PRIu64",\"end_pc\":%"PRIu64",\"start_target\":%"PRIu64",\"end_target\":%"PRIu64",",spc,epc,starget,etarget);
     fprintf(output,"\"start_hits\":%u,\"end_hits\":%u,\"order_error\":%s,\"counts_valid\":true,",seen_s?1:0,seen_e?1:0,order_error?"true":"false");
     fprintf(output,"\"user_privilege_available\":[%s,%s],\"unmapped_instructions\":%"PRIu64",",privilege_ok[0]?"true":"false",privilege_ok[1]?"true":"false",unmapped);
-    fprintf(output,"\"effective_work_diagnostics\":{\"action\":\"WARN_ONLY\",\"population\":\"user-mode application PC range minus explicit sync exclusion map\",\"interval\":\"warmup [W,S), measurement [S,E); before-instruction callbacks\",\"warmup_complete\":%s,\"measurement_complete\":%s,",seen_s&&!order_error?"true":"false",seen_s&&seen_e&&!order_error?"true":"false");
+    fprintf(output,"\"effective_work_diagnostics\":{\"action\":\"WARN_ONLY\",\"population\":\"user-mode application PC range minus explicit ranges and operation-context exclusion\",\"interval\":\"warmup [W,S), measurement [S,E); before-instruction callbacks\",\"warmup_complete\":%s,\"measurement_complete\":%s,",seen_s&&!order_error?"true":"false",seen_s&&seen_e&&!order_error?"true":"false");
     fprintf(output,"\"warmup\":{\"effective_by_hart\":[%"PRIu64",%"PRIu64"],\"effective_total\":%"PRIu64",\"raw_user_app_by_hart\":[%"PRIu64",%"PRIu64"],\"excluded_total\":%"PRIu64"},",warmup_work[0],warmup_work[1],warmup_work[0]+warmup_work[1],warmup_raw[0],warmup_raw[1],warmup_raw[0]+warmup_raw[1]-warmup_work[0]-warmup_work[1]);
     fprintf(output,"\"measurement\":{\"effective_by_hart\":[%"PRIu64",%"PRIu64"],\"effective_total\":%"PRIu64",\"raw_user_app_by_hart\":[%"PRIu64",%"PRIu64"],\"excluded_total\":%"PRIu64"}},",work[0],work[1],work[0]+work[1],raw_work[0],raw_work[1],raw_work[0]+raw_work[1]-work[0]-work[1]);
     fprintf(output,"\"work\":[%"PRIu64",%"PRIu64"],\"raw_work\":[%"PRIu64",%"PRIu64"],\"events\":[",work[0],work[1],raw_work[0],raw_work[1]);
@@ -181,11 +220,21 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
     starget=number(g_hash_table_lookup(values,"start_count"));etarget=number(g_hash_table_lookup(values,"end_count"));
     scount=number(g_hash_table_lookup(values,"start_baseline"));ecount=number(g_hash_table_lookup(values,"end_baseline"));
     roi_end=number(g_hash_table_lookup(opts,"roi-end"));
+    if(g_hash_table_contains(opts,"boot-roi-begin")) {
+        boot_roi_begin=number(g_hash_table_lookup(opts,"boot-roi-begin"));boot_roi_started=false;
+    }
+    host_timing=g_strcmp0(g_hash_table_lookup(opts,"host-timing"),"true")==0;
     if(app_begin>=app_end||spc<app_begin||spc>=app_end||epc<app_begin||epc>=app_end||scount>=starget||ecount>=etarget)return -1;
     if(spc==epc&&(scount!=ecount||starget>=etarget))return -1;
     blocks=g_array_new(false,false,sizeof(Range));excluded=g_array_new(false,false,sizeof(Range));
     read_ranges(g_hash_table_lookup(opts,"blocks"),blocks,true);read_ranges(g_hash_table_lookup(opts,"exclude"),excluded,false);
     output=fopen(g_hash_table_lookup(opts,"out"),"wx");if(!output)return -1;
+    if(g_hash_table_contains(opts,"sync-operations")) {
+        sync_operations_path=g_strdup(g_hash_table_lookup(opts,"sync-operations"));
+        sync_context_apply=true;
+        validation_scope_dir=g_path_get_dirname(g_hash_table_lookup(opts,"out"));
+        if(!scope_load())return -1;
+    }
     init_vectors();instructions=g_ptr_array_new_with_free_func(g_free);
     qemu_plugin_register_vcpu_init_cb(id,vcpu_init,NULL);
     qemu_plugin_register_vcpu_tb_trans_cb(id,translate,NULL);

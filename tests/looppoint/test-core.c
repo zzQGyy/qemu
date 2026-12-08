@@ -11,6 +11,12 @@ static bool second_region_global_bbv_is_local;
 static uint64_t observed_loop_iterations, observed_loop_work;
 static bool observed_loop_compute;
 static unsigned observed_loop_events;
+static unsigned observed_tiles;
+static uint64_t observed_tile_index, observed_tile_work;
+static uint64_t observed_tile_bbv_sum;
+static unsigned completed_barriers;
+static uint64_t completed_generation;
+static uint64_t completed_barrier_pc;
 static void region_cb(LPState *s, const LPMarker *a, const LPMarker *b,
                       void *opaque)
 {
@@ -56,6 +62,85 @@ static void loop_marker_cb(LPState *s, const LPMarker *m, void *opaque)
         observed_loop_compute = m->iteration_has_compute;
     }
 }
+
+static void tile_cb(LPState *s, uint64_t index, const uint64_t work[LP_MAX_HARTS],
+                    GHashTable *bbv, void *opaque)
+{
+    (void)s;
+    (void)opaque;
+    observed_tiles++;
+    observed_tile_index = index;
+    observed_tile_work = work[0] + work[1];
+    observed_tile_bbv_sum = 0;
+    GHashTableIter it;
+    gpointer value;
+    g_hash_table_iter_init(&it, bbv);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        observed_tile_bbv_sum += *(uint64_t *)value;
+    }
+}
+
+static void test_fixed_work_tiles_cover_all_candidates_and_reconcile_bbv(void)
+{
+    observed_tiles = 0;
+    observed_tile_index = observed_tile_work = observed_tile_bbv_sum = 0;
+    LPState *s = lp_new(2, 100, 0x100, 0x200, 0x100, 0x200,
+                        NULL, NULL, NULL);
+    s->instruction_weighted_bbv = true;
+    lp_set_tile_interval(s, 3);
+    lp_set_tile_callback(s, tile_cb);
+    lp_exclude_work_pc(s, 0x104);
+    s->static_bb[0] = 0x100;
+    s->static_bb[1] = 0x108;
+    lp_observe(s, 0, 0x100, 0x13, true);
+    lp_observe(s, 0, 0x104, 0x13, true); /* excluded from effective work */
+    lp_observe(s, 1, 0x108, 0x13, true);
+    lp_observe(s, 1, 0x10c, 0x13, false); /* supervisor instruction */
+    g_assert_cmpuint(observed_tiles, ==, 0);
+    lp_observe(s, 1, 0x110, 0x13, true);
+    g_assert_cmpuint(observed_tiles, ==, 1);
+    g_assert_cmpuint(observed_tile_index, ==, 0);
+    g_assert_cmpuint(observed_tile_work, ==, 3);
+    g_assert_cmpuint(observed_tile_bbv_sum, ==, observed_tile_work);
+    g_assert_cmpuint(s->tile_index, ==, 1);
+    g_assert_cmpuint(s->tile_work[0] + s->tile_work[1], ==, 0);
+    lp_free(s);
+}
+
+
+static void barrier_cb(LPState *s, uint64_t pc, uint64_t generation,
+                       unsigned hart, void *opaque)
+{
+    (void)s;
+    (void)hart;
+    (void)opaque;
+    completed_barriers++;
+    completed_generation = generation;
+    completed_barrier_pc = pc;
+}
+
+static void test_barrier_only_completes_after_each_hart_arrives(void)
+{
+    completed_barriers = 0;
+    completed_generation = completed_barrier_pc = 0;
+    LPState *s = lp_new(2, 100, 0x100, 0x200, 0x100, 0x200,
+                        NULL, NULL, NULL);
+    lp_set_barrier_callback(s, barrier_cb);
+    lp_add_barrier_marker(s, 0x150);
+    lp_observe_barrier(s, 0, 0x150, true);
+    g_assert_cmpuint(completed_barriers, ==, 0);
+    lp_observe_barrier(s, 1, 0x150, true);
+    g_assert_cmpuint(completed_barriers, ==, 1);
+    g_assert_cmpuint(completed_generation, ==, 1);
+    g_assert_cmphex(completed_barrier_pc, ==, 0x150);
+    lp_observe_barrier(s, 1, 0x150, true);
+    g_assert_cmpuint(completed_barriers, ==, 1);
+    lp_observe_barrier(s, 0, 0x150, true);
+    g_assert_cmpuint(completed_barriers, ==, 2);
+    g_assert_cmpuint(completed_generation, ==, 2);
+    lp_free(s);
+}
+
 static void test_all_harts(void)
 {
     regions = markers = 0; work0 = work1 = 0; start_hart = 99;
@@ -269,6 +354,15 @@ static void test_final_partial_region(void)
     g_assert_cmpuint(work1, ==, 1);
     lp_free(s);
 }
+static void test_backward_call_is_not_loop_candidate(void)
+{
+    uint64_t target=0;
+    /* jal ra,-8 (a backward call), versus jal zero,-8 (a loop/tail jump). */
+    g_assert_false(lp_loop_target(0x108,0xff9ff0ef,&target));
+    g_assert_true(lp_loop_target(0x108,0xff9ff06f,&target));
+    g_assert_cmphex(target,==,0x100);
+}
+
 static void test_decoder(void)
 {
     uint64_t target = 0;
@@ -294,6 +388,8 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/looppoint/all-harts", test_all_harts);
+    g_test_add_func("/looppoint/fixed-work-tiles", test_fixed_work_tiles_cover_all_candidates_and_reconcile_bbv);
+    g_test_add_func("/looppoint/barrier-generation", test_barrier_only_completes_after_each_hart_arrives);
     g_test_add_func("/looppoint/global-marker-counts",
                     test_same_marker_pc_has_global_counts);
     g_test_add_func("/looppoint/global-bbv-region-reset",
@@ -316,6 +412,7 @@ int main(int argc, char **argv)
                     test_target_count_must_match_exactly);
     g_test_add_func("/looppoint/filter", test_filter);
     g_test_add_func("/looppoint/decoder", test_decoder);
+    g_test_add_func("/looppoint/backward-call-filter", test_backward_call_is_not_loop_candidate);
     g_test_add_func("/looppoint/final-partial-region", test_final_partial_region);
     g_test_add_func("/looppoint/fingerprint", test_fingerprint);
     return g_test_run();

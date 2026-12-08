@@ -769,6 +769,17 @@ static void nemu_machine_set_checkpoint_mode(Object *obj, const char *value,
     }
 }
 
+static bool nemu_machine_get_keep_guest_timers(Object *obj, Error **errp)
+{
+    return NEMU_MACHINE(obj)->keep_guest_timer_interrupts;
+}
+
+static void nemu_machine_set_keep_guest_timers(Object *obj, bool value,
+                                              Error **errp)
+{
+    NEMU_MACHINE(obj)->keep_guest_timer_interrupts = value;
+}
+
 static void nemu_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -809,6 +820,9 @@ static void nemu_machine_class_init(ObjectClass *oc, const void *data)
                                   nemu_machine_set_workload_name);
     object_class_property_add_str(oc, "checkpoint-mode", NULL,
                                   nemu_machine_set_checkpoint_mode);
+    object_class_property_add_bool(oc, "keep-guest-timer-interrupts",
+                                  nemu_machine_get_keep_guest_timers,
+                                  nemu_machine_set_keep_guest_timers);
     object_class_property_add_bool(oc, "skip-boot", NULL,
                                   nemu_machine_set_skip_boot);
     object_class_property_add_str(oc, "limit-instructions", NULL,

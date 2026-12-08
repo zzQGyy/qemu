@@ -34,6 +34,10 @@ typedef struct {
     uint64_t branch_pc;
 } LPLoopState;
 typedef struct {
+    uint64_t arrivals[LP_MAX_HARTS];
+    uint64_t generation;
+} LPBarrierState;
+typedef struct {
     unsigned region_id;
     uint64_t pc, count;
     bool require_taken_branch;
@@ -42,9 +46,12 @@ typedef enum { LP_TARGET_WAIT, LP_TARGET_HIT, LP_TARGET_MISSED } LPTargetMatch;
 typedef struct LPState LPState;
 typedef void (*LPMarkerFn)(LPState *, const LPMarker *, void *);
 typedef void (*LPRegionFn)(LPState *, const LPMarker *, const LPMarker *, void *);
+typedef void (*LPTileFn)(LPState *, uint64_t, const uint64_t *, GHashTable *, void *);
+typedef void (*LPBarrierFn)(LPState *, uint64_t, uint64_t, unsigned, void *);
 struct LPState {
     unsigned harts;
     uint64_t interval, begin, end, marker_begin, marker_end;
+    uint64_t tile_interval, tile_index, tile_work[LP_MAX_HARTS];
     uint64_t total_work[LP_MAX_HARTS], region_work[LP_MAX_HARTS];
     uint64_t raw_total_work[LP_MAX_HARTS], raw_region_work[LP_MAX_HARTS];
     uint64_t bb_start[LP_MAX_HARTS], bb_size[LP_MAX_HARTS];
@@ -59,6 +66,7 @@ struct LPState {
     LPLoopState loops[LP_MAX_HARTS];
     uint64_t start_work[LP_MAX_HARTS];
     GHashTable *counts, *bbv, *global_bbv, *raw_bbv, *raw_global_bbv;
+    GHashTable *tile_bbv, *barrier_markers;
     GHashTable *bb_inst, *bbids, *loop_markers;
     GHashTable *loop_body_pcs, *excluded_work_pcs;
     uint64_t next_bbid, region_index;
@@ -67,9 +75,11 @@ struct LPState {
     GHashTable *loop_headers;
     GArray *excluded;
     LPMarker start;
-    bool have_start, gem5_backedge_mode;
+    bool have_start, gem5_backedge_mode, suppress_region_close;
     LPMarkerFn on_marker;
     LPRegionFn on_region;
+    LPTileFn on_tile;
+    LPBarrierFn on_barrier;
     void *opaque;
 };
 typedef struct { uint64_t begin, end; } LPRange;
@@ -209,6 +219,47 @@ static inline void lp_set_gem5_backedge_mode(LPState *s, bool enabled)
     g_assert(s);
     s->gem5_backedge_mode = enabled;
 }
+static inline void lp_set_tile_interval(LPState *s, uint64_t interval)
+{
+    g_assert(s && interval > 0);
+    s->tile_interval = interval;
+}
+static inline void lp_set_tile_callback(LPState *s, LPTileFn callback)
+{
+    g_assert(s);
+    s->on_tile = callback;
+}
+static inline void lp_set_barrier_callback(LPState *s, LPBarrierFn callback)
+{
+    g_assert(s);
+    s->on_barrier = callback;
+}
+static inline void lp_add_barrier_marker(LPState *s, uint64_t pc)
+{
+    g_assert(s && pc);
+    if (g_hash_table_contains(s->barrier_markers, &pc)) return;
+    uint64_t *key = g_new(uint64_t, 1);
+    LPBarrierState *state = g_new0(LPBarrierState, 1);
+    *key = pc;
+    g_hash_table_insert(s->barrier_markers, key, state);
+}
+static inline void lp_observe_barrier(LPState *s, unsigned hart,
+                                      uint64_t pc, bool user)
+{
+    if (!s || hart >= s->harts || !user) return;
+    LPBarrierState *state = g_hash_table_lookup(s->barrier_markers, &pc);
+    if (!state) return;
+    state->arrivals[hart]++;
+    uint64_t next_generation = state->generation + 1;
+    bool all_arrived = true;
+    for (unsigned h = 0; h < s->harts; h++) {
+        all_arrived &= state->arrivals[h] >= next_generation;
+    }
+    if (all_arrived) {
+        state->generation = next_generation;
+        if (s->on_barrier) s->on_barrier(s, pc, next_generation, hart, s->opaque);
+    }
+}
 static inline void lp_add(GHashTable *t, const char *key, uint64_t n)
 {
     uint64_t *v = g_hash_table_lookup(t, key);
@@ -296,6 +347,8 @@ static inline LPState *lp_new(unsigned harts, uint64_t interval,
     s->raw_bbv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     s->raw_global_bbv = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
+    s->tile_bbv = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    s->barrier_markers = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     s->bb_inst = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     s->loop_markers = g_hash_table_new_full(g_int64_hash, g_int64_equal,
                                              g_free, NULL);
@@ -317,8 +370,23 @@ static inline void lp_weighted_flush(LPState *s, unsigned hart)
     if (s->pending_work[hart]) {
         lp_add(s->bbv, local, s->pending_work[hart]);
         lp_add(s->global_bbv, global, s->pending_work[hart]);
+        if (s->tile_interval) lp_add(s->tile_bbv, local, s->pending_work[hart]);
     }
     s->pending_raw[hart] = s->pending_work[hart] = 0;
+}
+static inline void lp_close_tile(LPState *s)
+{
+    uint64_t n = 0;
+    for (unsigned h = 0; h < s->harts; h++) {
+        if (s->instruction_weighted_bbv) lp_weighted_flush(s, h);
+        n += s->tile_work[h];
+    }
+    if (n && s->on_tile) {
+        s->on_tile(s, s->tile_index, s->tile_work, s->tile_bbv, s->opaque);
+    }
+    memset(s->tile_work, 0, sizeof(s->tile_work));
+    g_hash_table_remove_all(s->tile_bbv);
+    s->tile_index++;
 }
 static inline void lp_close(LPState *s, LPMarker end)
 {
@@ -354,6 +422,8 @@ static inline bool lp_loop_target(uint64_t pc, uint32_t op, uint64_t *target)
                      (((uint64_t)op >> 8 & 0xf) << 1);
         imm = lp_sign_extend(v, 13);
     } else if ((op & 3) == 3 && (op & 0x7f) == 0x6f) {
+        unsigned rd = (op >> 7) & 31;
+        if (rd == 1 || rd == 5) return false; /* calls do not establish loops */
         uint64_t v = (((uint64_t)op >> 31) << 20) |
                      (((uint64_t)op >> 12 & 0xff) << 12) |
                      (((uint64_t)op >> 20 & 1) << 11) |
@@ -494,7 +564,7 @@ static inline void lp_resolve_branch(LPState *s, unsigned hart,
     for (unsigned i = 0; i < s->harts; i++) {
         global_work += s->region_work[i];
     }
-    if (s->have_start && global_work >= s->interval) {
+    if (!s->suppress_region_close && s->have_start && global_work >= s->interval) {
         lp_close(s, marker);
     }
     if (s->on_marker) {
@@ -523,7 +593,7 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
         for (unsigned h = 0; h < s->harts; h++) work += s->region_work[h];
         LPMarker header = {.hart=hart, .pc=pc, .count=lp_count(s,pc)+1,
                            .target_pc=pc, .target_count=lp_count(s,pc)+1};
-        if (s->have_start && work >= s->interval) {
+        if (!s->suppress_region_close && s->have_start && work >= s->interval) {
             lp_close(s, header);
             if (s->on_marker) s->on_marker(s, &header, s->opaque);
         }
@@ -580,6 +650,7 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
     }
     if (included) {
         s->region_work[hart]++; s->total_work[hart]++;
+        if (s->tile_interval) s->tile_work[hart]++;
         s->fingerprint ^= pc; s->fingerprint *= UINT64_C(1099511628211);
         s->fingerprint ^= op; s->fingerprint *= UINT64_C(1099511628211);
         s->fingerprint ^= hart; s->fingerprint *= UINT64_C(1099511628211);
@@ -602,12 +673,18 @@ static inline void lp_observe(LPState *s, unsigned hart, uint64_t pc,
     for (unsigned h = 0; h < s->harts; h++) {
         global_work += s->region_work[h];
     }
+    if (s->tile_interval) {
+        uint64_t tile_total = 0;
+        for (unsigned h = 0; h < s->harts; h++) tile_total += s->tile_work[h];
+        if (tile_total >= s->tile_interval) lp_close_tile(s);
+    }
     lp_branch_arm(&s->branches[hart], hart, pc, m.count, op,
                   marker_range && included);
 }
 static inline void lp_finish(LPState *s)
 {
     uint64_t n = 0;
+    if (s->tile_interval) lp_close_tile(s);
     for (unsigned h = 0; h < s->harts; h++) {
         n += s->region_work[h];
     }
@@ -626,6 +703,8 @@ static inline void lp_free(LPState *s)
     g_hash_table_destroy(s->global_bbv);
     g_hash_table_destroy(s->raw_bbv);
     g_hash_table_destroy(s->raw_global_bbv);
+    g_hash_table_destroy(s->tile_bbv);
+    g_hash_table_destroy(s->barrier_markers);
     g_hash_table_destroy(s->bb_inst);
     g_hash_table_destroy(s->loop_markers);
     g_hash_table_destroy(s->loop_body_pcs);

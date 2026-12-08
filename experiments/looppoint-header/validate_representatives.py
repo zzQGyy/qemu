@@ -99,7 +99,8 @@ def reference_region(root,name,rid):
 
 def identity(root,name,record,qemu,plugin,restorer):
     maps=root/'maps'/name;mp=load(maps/'map-summary.json');prof=load(root/'profiles'/name/'identity.json')
-    image=load(PIPE/'images'/name/'image.json')
+    image_root=root/'images' if (root/'images'/name/'image.json').exists() else PIPE/'images'
+    image=load(image_root/name/'image.json')
     if sha(mp['binary'])!=mp['binary_sha256'] or mp['binary_sha256']!=prof['binary_sha256'] or image['binary_sha256']!=prof['binary_sha256']:raise ValueError('binary/map/profile identity mismatch')
     if image['argv']!=prof['argv'] or sha(image['firmware'])!=prof['firmware_sha256']:raise ValueError('input/firmware identity mismatch')
     if sha(qemu)!=prof['qemu_sha256']:raise ValueError('QEMU changed since profile')
@@ -153,7 +154,7 @@ def require_validation(root,name,record,restorer):
     return result
 
 def validate_one(root,name,record,args):
-    rid=str(record['representative']);out=root/'representative-validation'/name/rid
+    rid=str(record['representative']);out=root/getattr(args,'validation_subdir','representative-validation')/name/rid
     out.mkdir(parents=True,exist_ok=True)
     # This manifest is only published after all requested replays; preserve old one.
     if (out/'validation.json').exists():raise ValueError('validation exists; use a fresh library/output root, do not overwrite evidence')
@@ -168,6 +169,8 @@ def validate_one(root,name,record,args):
              '-serial','file:'+str(uart),'-accel','tcg,thread='+args.tcg,
              '-M','nemu,checkpoint='+record['checkpoint']+',gcpt-restore='+str(args.restorer),
              '-plugin',str(args.plugin)+',config='+str(config)+',blocks='+str(root/'maps'/name/'static-blocks.tsv')+',exclude='+str(root/'maps'/name/'sync-ranges.tsv')+',roi-end='+load(root/'maps'/name/'map-summary.json')['roi_end']+',out='+str(obs)]
+        operations=root/'static-v3'/name/'sync-operations.tsv'
+        if operations.exists():cmd[-1]+= ',sync-operations='+str(operations)
         dump(work/'command.json',cmd)
         env=os.environ.copy();env.pop('LD_PRELOAD',None);env.pop('PYTHONPATH',None)
         start=time.time()
@@ -182,6 +185,9 @@ def validate_one(root,name,record,args):
     # Detect inputs changing while replay was running.
     if ident!=identity(root,name,record,args.qemu,args.plugin,args.restorer):raise ValueError('inputs changed during QEMU validation')
     result=assess(decoded,reference_region(root,name,rid),DEFAULT_POLICY)
+    if getattr(args,'validation_subdir','representative-validation') != 'representative-validation':
+        result['validation_subdir']=args.validation_subdir
+    result['effective_work_filter_contract']='unconditional ranges plus operation-context exclusions; same runtime observer as source profiling when sync-operations map is provided'
     result['profile_expected_effective']={phase:record['region_config'].get('expected_'+phase+'_effective') for phase in ('warmup','measurement')}
     dump(out/'validation.json',{'identity':ident,'policy':DEFAULT_POLICY,'runs':runs,'assessment':result,'updated_at':time.time(),
          'meaning':'replay screening only; no numerical/task/performance correctness proof'})
