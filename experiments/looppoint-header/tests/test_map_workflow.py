@@ -5,11 +5,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from audit_dynamic_maps import audit_dynamic_maps
-from finalize_maps import finalize_maps
-from ai_review_bundle import build_ai_review_bundle
-from summarize_dynamic_profile import summarize_profile
-from run_map_audit_profile import validate_image_contract
+from lp_pipeline.maps.audit import audit_dynamic_maps
+from lp_pipeline.maps.finalize import finalize_maps
+from lp_pipeline.legacy.ai_review_bundle import build_ai_review_bundle
+from lp_pipeline.validation.profile import summarize_profile
+from lp_pipeline.legacy.run_map_audit_profile import validate_image_contract
 
 
 HASH = "a" * 64
@@ -169,7 +169,7 @@ class FinalMapTests(unittest.TestCase):
         audit = {"binary_sha256": HASH, "filter_mode": "audit_unfiltered",
                  "candidate_filter_map_sha256": "c" * 64,
                  "active_filter_map_sha256": "d" * 64, "filter_audit": []}
-        from finalize_maps import write_outputs
+        from lp_pipeline.maps.finalize import write_outputs
         result = finalize_maps(static, audit, static_marks(), {"binary_sha256": HASH})
         with tempfile.TemporaryDirectory() as tmp:
             write_outputs(result, Path(tmp))

@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from elf_decode import parse_disassembly, control
-from scfg import build_scfg
-from static_mark_map import discover_loop_headers
+from lp_pipeline.graphs.elf import parse_disassembly, control
+from lp_pipeline.graphs.scfg import build_scfg
+from lp_pipeline.source.marks import discover_loop_headers
 
 
 class DecoderTests(unittest.TestCase):

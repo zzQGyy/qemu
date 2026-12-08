@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dcfg_loops import analyze_dcfg
+from lp_pipeline.graphs.dcfg import analyze_dcfg
 
 
 def graph(edges, entries=None):

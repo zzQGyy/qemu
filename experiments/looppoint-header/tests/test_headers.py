@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from header_maps import natural_loops
+from lp_pipeline.legacy.header_maps import natural_loops
 
 
 class NaturalLoopTests(unittest.TestCase):
@@ -32,13 +32,13 @@ class NaturalLoopTests(unittest.TestCase):
 
 class InstructionCFGTests(unittest.TestCase):
     def test_call_is_fallthrough_and_not_callee_edge(self):
-        from header_maps import instruction_successors
+        from lp_pipeline.legacy.header_maps import instruction_successors
         from splash2_pipeline import Instruction
         ins = Instruction(0x120,4,0x000000ef,'jal','ra,100 <callee>',0x100)
         self.assertEqual(instruction_successors(ins,{0x100,0x120,0x124}),{0x124})
 
     def test_unknown_indirect_jump_rejected(self):
-        from header_maps import instruction_successors
+        from lp_pipeline.legacy.header_maps import instruction_successors
         from splash2_pipeline import Instruction
         ins = Instruction(0x120,4,0x00078067,'jr','a5',None)
         with self.assertRaisesRegex(ValueError,'unresolved indirect jump'):

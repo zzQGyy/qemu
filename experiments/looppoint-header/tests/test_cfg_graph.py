@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cfg_graph import adjacency, analyze_function, dominators, natural_loops, components
+from lp_pipeline.graphs.cfg import adjacency, analyze_function, dominators, natural_loops, components
 
 
 def cfg(edges, extra=()):

@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from run_four_layer_batch import operation_gate
+from lp_pipeline.legacy.run_four_layer_batch import operation_gate
 
 class RuntimeGate(unittest.TestCase):
     def test_ordinary_application_store_filtered_outside_operation_is_rejected(self):

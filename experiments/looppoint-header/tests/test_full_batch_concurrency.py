@@ -10,10 +10,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import run_scfg_dcfg
-import refine_scfg_maps
-
-
+from lp_pipeline.legacy import run_scfg_dcfg as run_scfg_dcfg
+from lp_pipeline.legacy import refine_scfg_maps as refine_scfg_maps
 class FullBatchConcurrencyTests(unittest.TestCase):
     def test_default_dcfg_starts_all_28_runs_before_any_finishes(self):
         workloads = [f'case-{i}' for i in range(14)]

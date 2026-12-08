@@ -2,9 +2,9 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import poll_wait_candidates as api
-from loop_inventory import discover_static
-from scfg import build_scfg
+from lp_pipeline.validation import candidates as api
+from lp_pipeline.graphs.inventory import discover_static
+from lp_pipeline.graphs.scfg import build_scfg
 from test_loop_inventory import ASM, HASH
 
 class MachineCandidates(unittest.TestCase):

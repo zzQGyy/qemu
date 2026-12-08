@@ -4,10 +4,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scfg import build_scfg
-from static_mark_map import build_mark_map
-from static_filter_map import build_static_filter_map
-from run_static_maps import derive_runtime_artifacts
+from lp_pipeline.graphs.scfg import build_scfg
+from lp_pipeline.source.marks import build_mark_map
+from lp_pipeline.source.filters import build_static_filter_map
+from lp_pipeline.source.analysis import derive_runtime_artifacts
 
 
 ELF_HASH = "a" * 64
@@ -116,7 +116,7 @@ class StaticMarkMapTests(unittest.TestCase):
                             for row in loop_rows[0]["evidence"].get("merged_evidence", [loop_rows[0]["evidence"]])))
 
     def test_reports_unresolved_indirect_control_flow(self):
-        from static_mark_map import discover_loop_headers
+        from lp_pipeline.source.marks import discover_loop_headers
         rows, unresolved = discover_loop_headers("""
 0000000000002000 <worker>:
  2000: 00050067             jr a0
@@ -288,7 +288,7 @@ class StaticFilterMapTests(unittest.TestCase):
         self.assertIn(["0x100", "0x10a"], result["proposed_filter_ranges"])
 
     def test_source_operation_rule_maps_only_instructions_on_matching_dwarf_lines(self):
-        from static_filter_map import source_instruction_candidates
+        from lp_pipeline.source.filters import source_instruction_candidates
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "expanded.c"
             source.write_text("\n".join([
@@ -325,7 +325,7 @@ class StaticFilterMapTests(unittest.TestCase):
             self.assertEqual(unresolved, [])
 
     def test_unmapped_source_sync_rule_is_unresolved_not_widened(self):
-        from static_filter_map import source_instruction_candidates
+        from lp_pipeline.source.filters import source_instruction_candidates
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "expanded.c"
             source.write_text("\n".join(["Cycle = (barrier).cycle;",

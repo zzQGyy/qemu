@@ -10,6 +10,10 @@
 #ifndef VALIDATION_TEST
 #include <qemu-plugin.h>
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
+#include "tcg_tb.h"
+static bool tcg_tb_bbv;
+static GHashTable *tb_features;
+static char *tb_feature_path;
 #endif
 
 typedef struct {uint64_t begin, end;} Range;
@@ -159,10 +163,19 @@ static void exec(unsigned hart,void *data) {
 }
 static void translate(struct qemu_plugin_tb *tb,void *unused) {
     (void)unused;
+    uint64_t tb_feature=0;
+    if(tcg_tb_bbv){
+        for(size_t i=0;i<qemu_plugin_tb_n_insns(tb);i++){
+            uint64_t pc=qemu_plugin_insn_vaddr(qemu_plugin_tb_get_insn(tb,i));
+            if(pc>=app_begin && pc<app_end){
+                g_mutex_lock(&mutex);tb_feature=lp_tb_from_translation(tb_features,tb);g_mutex_unlock(&mutex);break;
+            }
+        }
+    }
     for(size_t i=0;i<qemu_plugin_tb_n_insns(tb);i++) {
         struct qemu_plugin_insn *q=qemu_plugin_tb_get_insn(tb,i);uint64_t pc=qemu_plugin_insn_vaddr(q);
         if((pc<app_begin||pc>=app_end)&&pc!=roi_end)continue;
-        Instruction *x=g_new0(Instruction,1);x->pc=pc;x->bb=lookup(blocks,pc);x->excluded=lookup(excluded,pc)!=0;
+        Instruction *x=g_new0(Instruction,1);x->pc=pc;x->bb=tcg_tb_bbv?tb_feature:lookup(blocks,pc);x->excluded=lookup(excluded,pc)!=0;
         g_mutex_lock(&mutex);g_ptr_array_add(instructions,x);g_mutex_unlock(&mutex);
         qemu_plugin_register_vcpu_insn_exec_cb(q,exec,QEMU_PLUGIN_CB_R_REGS,x);
     }
@@ -178,8 +191,10 @@ static void print_vector(const char *name,GHashTable *table) {
 static void finish(void *unused) {
     (void)unused;g_mutex_lock(&mutex);
     scope_close();
+    if(tb_features){lp_tb_export(tb_features,tb_feature_path);g_hash_table_destroy(tb_features);tb_features=NULL;}
+    fprintf(output,"{\"bbv_source\":\"%s\",\"bbv_identity\":\"%s\",",tcg_tb_bbv?"tcg-tb":"static",tcg_tb_bbv?"riscv-tcg-tb-v1-content-sha256-64":"static-block-start-pc");
     bool time_valid=host_timing&&host_time_ok&&seen_s&&seen_e&&!order_error&&host_wall_end_ns>=host_wall_start_ns&&host_cpu_end_ns>=host_cpu_start_ns;
-    fprintf(output,"{\"host_timing\":{\"available\":%s,\"scope\":\"S-to-E host elapsed and process CPU nanoseconds; not target cycles\",\"wall_ns\":",time_valid?"true":"false");
+    fprintf(output,"\"host_timing\":{\"available\":%s,\"scope\":\"S-to-E host elapsed and process CPU nanoseconds; not target cycles\",\"wall_ns\":",time_valid?"true":"false");
     if(time_valid)fprintf(output,"%"PRIu64,host_wall_end_ns-host_wall_start_ns);else fprintf(output,"null");
     fprintf(output,",\"process_cpu_ns\":");
     if(time_valid)fprintf(output,"%"PRIu64,host_cpu_end_ns-host_cpu_start_ns);else fprintf(output,"null");
@@ -203,7 +218,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
         if(!kv[1])return -1;
         g_hash_table_insert(opts,g_strdup(kv[0]),g_strdup(kv[1]));g_strfreev(kv);
     }
-    const char *required[]={"config","blocks","exclude","roi-end","out"};
+    const char *source=g_hash_table_lookup(opts,"bbv-source");
+    if(source && strcmp(source,"static") && strcmp(source,"tcg-tb"))return -1;
+    tcg_tb_bbv=source && !strcmp(source,"tcg-tb");
+    if((tcg_tb_bbv && g_hash_table_contains(opts,"blocks")) || (!tcg_tb_bbv && !g_hash_table_contains(opts,"blocks")))return -1;
+    const char *required[]={"config","exclude","roi-end","out"};
     for(unsigned i=0;i<G_N_ELEMENTS(required);i++)if(!g_hash_table_contains(opts,required[i]))return -1;
     FILE *cfg=fopen(g_hash_table_lookup(opts,"config"),"r");if(!cfg)return -1;
     GHashTable *values=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);char key[128],value[4096];
@@ -227,7 +246,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
     if(app_begin>=app_end||spc<app_begin||spc>=app_end||epc<app_begin||epc>=app_end||scount>=starget||ecount>=etarget)return -1;
     if(spc==epc&&(scount!=ecount||starget>=etarget))return -1;
     blocks=g_array_new(false,false,sizeof(Range));excluded=g_array_new(false,false,sizeof(Range));
-    read_ranges(g_hash_table_lookup(opts,"blocks"),blocks,true);read_ranges(g_hash_table_lookup(opts,"exclude"),excluded,false);
+    if(!tcg_tb_bbv)read_ranges(g_hash_table_lookup(opts,"blocks"),blocks,true);
+    read_ranges(g_hash_table_lookup(opts,"exclude"),excluded,false);
     output=fopen(g_hash_table_lookup(opts,"out"),"wx");if(!output)return -1;
     if(g_hash_table_contains(opts,"sync-operations")) {
         sync_operations_path=g_strdup(g_hash_table_lookup(opts,"sync-operations"));
@@ -235,6 +255,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
         validation_scope_dir=g_path_get_dirname(g_hash_table_lookup(opts,"out"));
         if(!scope_load())return -1;
     }
+    if(tcg_tb_bbv){tb_features=lp_tb_registry_new();tb_feature_path=g_strconcat(g_hash_table_lookup(opts,"out"),".tb-features.jsonl",NULL);}
     init_vectors();instructions=g_ptr_array_new_with_free_func(g_free);
     qemu_plugin_register_vcpu_init_cb(id,vcpu_init,NULL);
     qemu_plugin_register_vcpu_tb_trans_cb(id,translate,NULL);

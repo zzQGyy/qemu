@@ -1,7 +1,7 @@
 import sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from prepare_wse import apply_w_override, profile_work_expectations
+from lp_pipeline.legacy.prepare_wse import apply_w_override, profile_work_expectations
 
 class WarmupOverrideTests(unittest.TestCase):
     def test_override_changes_only_checkpoint_and_warmup_origin(self):

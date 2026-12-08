@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from classify_loop_paths import validate_poll_episodes,predicate_kind
+from lp_pipeline.legacy.loop_classification import validate_poll_episodes,predicate_kind
 
 PRED={'continue_comparison':'ne_expr','target_kind':'loop_invariant','branch_pc':'0x104','load_pc':'0x100','load_register':'a4','target_register':'ra','exit_pc':'0x108'}
 

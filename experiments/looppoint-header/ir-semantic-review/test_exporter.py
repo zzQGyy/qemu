@@ -10,7 +10,7 @@ from semantics import SSA, intrinsic_work
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from compiler_ir import allocated_sections
+from lp_pipeline.legacy.compiler_ir import allocated_sections
 
 
 class ExporterTests(unittest.TestCase):

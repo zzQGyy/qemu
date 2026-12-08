@@ -3,7 +3,8 @@ import unittest
 import tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from poll_wait_candidates import empty_wait_conditions, pure_poll_bodies, source_wait_records
+from lp_pipeline.legacy.poll_candidates import empty_wait_conditions, source_wait_records
+from lp_pipeline.validation.candidates import pure_poll_bodies
 
 class PollWaitTests(unittest.TestCase):
     def test_empty_wait_has_source_evidence(self):

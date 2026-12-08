@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import classify_loop_paths as api
+from lp_pipeline.validation import classify as api
 from test_compiler_poll_validation import PRED,trace
 
 class InventoryValidation(unittest.TestCase):

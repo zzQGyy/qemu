@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from make_loop_maps import generate_loop_maps
+from lp_pipeline.maps.compose import generate_loop_maps
 
 class LoopMaps(unittest.TestCase):
     def test_wait_is_filtered_and_not_a_compute_mark_but_other_loop_kept(self):

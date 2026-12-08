@@ -3,8 +3,8 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import loop_inventory as api
-from scfg import build_scfg
+from lp_pipeline.graphs import inventory as api
+from lp_pipeline.graphs.scfg import build_scfg
 
 ASM = '''00001000 <wait>:
  1000: 00052303 lw t1,0(a0)

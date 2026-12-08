@@ -11,7 +11,7 @@ ROOT = BASE / 'looppoint-experiments/20261128-compiler-ir-v1'
 OUT = Path(__file__).resolve().parent
 CODE = BASE / 'worktrees/qemu-looppoint-gem5-backedge/experiments/looppoint-header'
 sys.path.insert(0, str(CODE))
-from compiler_ir import allocated_sections
+from lp_pipeline.legacy.compiler_ir import allocated_sections
 
 WORKLOADS = 'barnes cholesky fft fmm lu_cb lu_ncb ocean_cp ocean_ncp radiosity radix raytrace volrend water_nsquared water_spatial'.split()
 

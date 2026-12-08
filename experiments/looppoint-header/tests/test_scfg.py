@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from scfg import build_scfg
+from lp_pipeline.graphs.scfg import build_scfg
 
 class SCFGTests(unittest.TestCase):
     def test_address_comment_does_not_create_control_edge(self):

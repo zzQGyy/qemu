@@ -2,8 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from four_layer_maps import lower_barriers, compiler_functions, compiler_loop_records, operation_ranges
-from static_filter_map import build_static_filter_map
+from lp_pipeline.legacy.source_rewrite import lower_barriers, compiler_functions, compiler_loop_records, operation_ranges
+from lp_pipeline.source.filters import build_static_filter_map
 
 BARRIER = '''{
  unsigned long Error, Cycle;

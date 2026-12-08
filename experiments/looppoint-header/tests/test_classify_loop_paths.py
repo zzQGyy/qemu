@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from classify_loop_paths import validate_poll_episodes, classify_paths, predicate_kind
+from lp_pipeline.legacy.loop_classification import validate_poll_episodes, classify_paths, predicate_kind
 
 
 def episode(writer='producer',changed=True):

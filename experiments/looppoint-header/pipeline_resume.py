@@ -5,6 +5,7 @@ Every workload advances as its own prerequisites finish. Raw capture, restore,
 output-oracle and target-cycle validation remain separate states.
 """
 import argparse
+from lp_pipeline.files import sha, dump, load
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from collections import Counter
 import hashlib
@@ -26,19 +27,10 @@ CPU='rv64,v=false,h=false,smstateen=true,sv48=false,sv57=false'
 LOCK=threading.Lock()
 
 
-def sha(path):
-    h=hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for b in iter(lambda:stream.read(1024**2),b''):h.update(b)
-    return h.hexdigest()
 
 
-def dump(path,data):
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    tmp=path.with_suffix(path.suffix+'.tmp');tmp.write_text(json.dumps(data,indent=2)+'\n');tmp.replace(path)
 
 
-def load(path):return json.loads(Path(path).read_text())
 
 
 def rows(path):
@@ -97,6 +89,11 @@ def execute(command,out,label):
     return code
 
 
+def bbv_options(mapping,blocks,*,validation=False):
+    if mapping.get('basic_block_source')=='qemu-tcg-tb':return ['bbv-source=tcg-tb']
+    return [f'{"blocks" if validation else "static-blocks"}={blocks}']
+
+
 def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
     source=a.prior/'validation'/w
     out=a.root/phase/w/f'rep-{rep:03d}';out.mkdir(parents=True,exist_ok=False)
@@ -105,7 +102,8 @@ def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
     if sha(mapping['binary'])!=mapping['binary_sha256'] or image['binary_sha256']!=mapping['binary_sha256'] or sha(firmware)!=image['firmware_sha256']:
         raise ValueError('ELF/firmware contract mismatch')
     maps=out/'runtime-map';maps.mkdir()
-    shutil.copy2(static/'static-blocks.tsv',maps/'static-blocks.tsv')
+    if mapping.get('basic_block_source')!='qemu-tcg-tb':
+        shutil.copy2(static/'static-blocks.tsv',maps/'static-blocks.tsv')
     active=source/'final'/w/'filter-ranges.tsv';shutil.copy2(active,maps/'sync-ranges.tsv')
     marks=load(static/'static-mark-map.json')
     if boundary:
@@ -117,20 +115,23 @@ def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
     plugin=a.root/'tools'/('libprofile-canonical.so' if boundary else 'libprofile-apply.so')
     opts=[str(plugin),f'target={out}/profile',f'workload=splash2-{w}','interval=10000000',
         f"app-begin={mapping['app_begin']}",f"app-end={mapping['app_end']}",f"marker-begin={mapping['app_begin']}",f"marker-end={mapping['app_end']}",
-        'harts=2',f"roi-begin={mapping['roi_begin']}",f"roi-end={mapping['roi_end']}",f'static-blocks={maps}/static-blocks.tsv',f'sync-ranges={maps}/sync-ranges.tsv',
+        'harts=2',f"roi-begin={mapping['roi_begin']}",f"roi-end={mapping['roi_end']}",f'sync-ranges={maps}/sync-ranges.tsv',
         'boundary-mode=gem5-backedge','tile-work=1000000',f'barrier-markers={maps}/barrier-markers.txt',f'audit-markers={maps}/audit-markers.tsv',
         f'sync-operations={static}/sync-operations.tsv','sync-context-apply=true']
+    opts+=bbv_options(mapping,maps/'static-blocks.tsv')
     if boundary:opts += [f'stable-map={maps}/stable-map.tsv','region-tolerance-pct=3']
     command=common(a.qemu,a.tcg)+['-M','nemu','-bios',str(firmware),'-plugin',','.join(opts),'-serial','file:'+str(out/'uart.log')]
     for extra in extra_plugins:command+=['-plugin',extra]
     identity={'binary_sha256':mapping['binary_sha256'],'firmware_sha256':sha(firmware),'qemu':str(a.qemu),'qemu_sha256':sha(a.qemu),
         'plugin_sha256':sha(plugin),'harts':2,'tcg':a.tcg,'argv':image['argv'],'image_argv':image['argv'],'image_stdin':image.get('stdin'),
         'filter_map_sha256':sha(active),'candidate_filter_map_sha256':sha(static/'static-filter-ranges.tsv'),
-        'sync_operations_sha256':sha(static/'sync-operations.tsv'),'sync_context_apply':True,'source':str(source),'binary':mapping['binary'],'extra_plugins':list(extra_plugins)}
+        'sync_operations_sha256':sha(static/'sync-operations.tsv'),'sync_context_apply':True,'source':str(source),'binary':mapping['binary'],'extra_plugins':list(extra_plugins),'bbv_source':mapping.get('bbv_source','static'),'bbv_identity':'riscv-tcg-tb-v1-content-sha256-64' if mapping.get('basic_block_source')=='qemu-tcg-tb' else 'static-block-start-pc'}
     dump(out/'identity.json',identity)
     rc=execute(command,out,'qemu');uart=(out/'uart.log').read_text(errors='replace')
     region_path=out/'profile/looppoint-regions.jsonl';region_rows=[r for r in rows(region_path) if r.get('type')=='region'];footers=[r for r in rows(region_path) if r.get('type')=='complete']
     if rc or len(footers)!=1 or not footers[0]['roi_end_seen'] or f'SPLASH_EXIT workload={w} wait_status=0' not in uart:raise ValueError('profile incomplete')
+    if mapping.get('basic_block_source')=='qemu-tcg-tb':
+        if not (out/'profile/tb-features.jsonl').is_file() or footers[0].get('bbv_definition')!='hart_x_tcg_TB_instruction_weight':raise ValueError('TCG TB BBV receipt missing')
     if any(sum(r['work'])!=sum(r['bbv'].values()) or sum(r['work'])!=sum(r['global_bbv'].values()) for r in region_rows):raise ValueError('BBV accounting mismatch')
     dump(out/'result.json',{'status':'PASS','returncode':rc,'roi_complete':True,'regions':len(region_rows),'effective_work':sum(sum(r['work']) for r in region_rows)})
     if boundary:
@@ -143,7 +144,7 @@ def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
         if event['event']=='COMPLETE':footer=event
     if not footer or not footer['roi_end_seen'] or footer['entries']!=footer['returns'] or footer['missing_registers'] or footer['open_scopes_at_exit'] or footer.get('protocol_conflicts',0):raise ValueError('operation evidence incomplete')
     if boundary:return out
-    from summarize_dynamic_profile import summarize_profile
+    from lp_pipeline.validation.profile import summarize_profile
     data=summarize_profile(run_id=f'apply-{rep}',binary=mapping['binary'],pc_audit=out/'profile/instruction-pcs.jsonl',
         regions=region_path,loops=out/'profile/looppoint-loops.jsonl',barriers=out/'profile/looppoint-barriers.jsonl',tile_work=1000000,
         static_mark_events=out/'profile/mark-events.jsonl',active_filter_map=maps/'sync-ranges.tsv',filter_mode='apply',
@@ -184,9 +185,11 @@ def replay(a,w,key,record,rep,meta):
     if int(cfg['start_baseline'])>=int(s['count']) or int(cfg['end_baseline'])>=int(e['count']):raise ValueError('checkpoint already passed S/E')
     config=out/'region.cfg';config.write_text(''.join(f'{k} {v}\n' for k,v in cfg.items()))
     static=a.prior/'validation'/w/'static-v3'/w
+    block_options=','.join(bbv_options(meta,static/'static-blocks.tsv',validation=True))
     command=restore_command(a.qemu,cp,a.restorer,out/'uart.log',a.tcg)+['-plugin',
-        f"{a.root}/tools/libvalidate.so,config={config},blocks={static}/static-blocks.tsv,exclude={a.prior}/validation/{w}/final/{w}/filter-ranges.tsv,roi-end={meta['roi_end']},out={out}/observation.json,sync-operations={static}/sync-operations.tsv"]
+        f"{a.root}/tools/libvalidate.so,config={config},{block_options},exclude={a.prior}/validation/{w}/final/{w}/filter-ranges.tsv,roi-end={meta['roi_end']},out={out}/observation.json,sync-operations={static}/sync-operations.tsv"]
     rc=execute(command,out,'qemu');o=load(out/'observation.json');events=o['events']
+    if meta.get('basic_block_source')=='qemu-tcg-tb' and (o.get('bbv_source')!='tcg-tb' or not (out/'observation.json.tb-features.jsonl').is_file()):raise ValueError('restore did not use TCG TB BBV')
     endpoint=len(events)==2 and [x['kind'] for x in events]==['S','E'] and [int(x['count']) for x in events]==[int(s['count']),int(e['count'])] and not o['order_error']
     uart=(out/'uart.log').read_text(errors='replace');normal=rc==0 and f'SPLASH_EXIT workload={w} wait_status=0' in uart
     reference=[x for x in rows(a.root/'canonical'/w/'rep-000/profile/looppoint-regions.jsonl') if x.get('type')=='region'][int(key)]
@@ -260,8 +263,8 @@ def workload(a,w):
         source=a.prior/'validation'/w;static=source/'static-v3'/w
         stage(a.root,w,'APPLY_RUNNING',tasks=3)
         with ThreadPoolExecutor(max_workers=3) as pool:profiles=list(pool.map(lambda i:profile(a,w,i,'apply'),range(3)))
-        from audit_dynamic_maps import audit_dynamic_maps
-        from canonical_boundary_map import build_boundary_inputs,write_boundary_inputs
+        from lp_pipeline.maps.audit import audit_dynamic_maps
+        from lp_pipeline.maps.boundaries import build_boundary_inputs,write_boundary_inputs
         marks=load(static/'static-mark-map.json')
         audit=audit_dynamic_maps(load(static/'static-filter-candidates.json'),marks,profiles,region_length=10000000,max_marker_drift=.03,max_evidence_records=32)
         dump(a.root/'audit'/w/'applied.json',audit)
@@ -269,7 +272,7 @@ def workload(a,w):
         stage(a.root,w,'CANONICAL_RUNNING',tasks=3)
         with ThreadPoolExecutor(max_workers=3) as pool:dirs=list(pool.map(lambda i:profile(a,w,i,'canonical',boundary),range(3)))
         stage(a.root,w,'CANONICAL_COMPLETE')
-        from dynamic_loop_audit import audit_loops,profile_vectors,attach_compiler_conclusions
+        from lp_pipeline.validation.audit import audit_loops,profile_vectors,attach_compiler_conclusions
         scfg=load(a.prior/'scfg'/w/'scfg.json')
         graph_runs=[load(a.prior/'dcfg-ir'/w/f'rep-{i:03d}/profile/dcfg.json') for i in range(2)]
         loop_audit=audit_loops(scfg,[graph_runs[i%2] for i in range(3)],

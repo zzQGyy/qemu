@@ -10,6 +10,7 @@
 #include <string.h>
 #include <zlib.h>
 #include "checkpoint/looppoint-core.h"
+#include "tcg_tb.h"
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 typedef struct { uint64_t pc, bb; uint32_t op; unsigned size; bool excluded; bool in_app; } LPInsn;
@@ -43,6 +44,8 @@ static gint roi_active_flag;
 static uint64_t outside_roi_app, sync_filtered, user_callbacks, kernel_tb_entries, kernel_tb_entries_roi, unmapped_instructions;
 static GArray *static_blocks, *sync_ranges;
 static char *static_blocks_path, *sync_ranges_path;
+static bool tcg_tb_bbv;
+static GHashTable *tb_features;
 static unsigned expected_harts;
 static uint64_t profiled_work[LP_MAX_HARTS], profiled_raw_work[LP_MAX_HARTS];
 static uint64_t region_privilege_instructions[2][4];
@@ -671,6 +674,15 @@ static void tb_translate(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
     bool has_app = false;
+    uint64_t tb_feature=0;
+    if(tcg_tb_bbv){
+        for(size_t i=0;i<qemu_plugin_tb_n_insns(tb);i++){
+            uint64_t pc=qemu_plugin_insn_vaddr(qemu_plugin_tb_get_insn(tb,i));
+            if(pc>=app_begin && pc<app_end){
+                g_mutex_lock(&lock);tb_feature=lp_tb_from_translation(tb_features,tb);g_mutex_unlock(&lock);break;
+            }
+        }
+    }
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
         struct qemu_plugin_insn *qi = qemu_plugin_tb_get_insn(tb,i);
         uint64_t pc=qemu_plugin_insn_vaddr(qi);
@@ -682,7 +694,7 @@ static void tb_translate(struct qemu_plugin_tb *tb, void *userdata)
             uint8_t bytes[4]={0};
             if(x->size>sizeof(bytes) || qemu_plugin_insn_data(qi,bytes,x->size)!=x->size){g_free(x);continue;}
             for(unsigned j=0;j<x->size;j++)x->op|=(uint32_t)bytes[j]<<(j*8);
-            x->bb=lookup_bb(pc);x->excluded=lookup_excluded(pc);
+            x->bb=tcg_tb_bbv?tb_feature:lookup_bb(pc);x->excluded=lookup_excluded(pc);
         }
         g_mutex_lock(&lock);g_ptr_array_add(instructions,x);
         qemu_plugin_register_vcpu_insn_exec_cb(qi,instruction_exec,QEMU_PLUGIN_CB_R_REGS,x);
@@ -717,12 +729,13 @@ static void at_exit(void *userdata)
                     ",\"roi_end_seen\":%s,\"sync_filtered_instructions\":%" PRIu64
                     ",\"nonuser_tb_entries\":%" PRIu64 ",\"nonuser_tb_entries_during_roi\":%" PRIu64
                     ",\"unmapped_instructions\":%" PRIu64 ",\"outside_roi_app_callbacks\":%" PRIu64
-                    ",\"bbv_definition\":\"hart_x_static_BB_instruction_weight\"}\n",
+                    ",\"bbv_definition\":\"%s\"}\n",
                     state->region_index, work, raw_work,
                     state->raw_total_work[0] + state->raw_total_work[1],
                     total, pre_region, state->post_region_work,
                     roi_done ? "true" : "false", sync_filtered, kernel_tb_entries,
-                    kernel_tb_entries_roi, unmapped_instructions, outside_roi_app);
+                    kernel_tb_entries_roi, unmapped_instructions, outside_roi_app,
+                    tcg_tb_bbv?"hart_x_tcg_TB_instruction_weight":"hart_x_static_BB_instruction_weight");
         }
         if (pc_audit_file) {
             GPtrArray *rows = g_ptr_array_new();
@@ -789,6 +802,10 @@ static void at_exit(void *userdata)
     if (barriers_file) { fclose(barriers_file); barriers_file = NULL; }
     if (pc_audit_file) { fclose(pc_audit_file); pc_audit_file = NULL; }
     if (audit_marks_file) { fclose(audit_marks_file); audit_marks_file = NULL; }
+    if(tb_features){
+        char *path=g_build_filename(target_dir,"tb-features.jsonl",NULL);
+        lp_tb_export(tb_features,path);g_free(path);g_hash_table_destroy(tb_features);tb_features=NULL;
+    }
     if (selections_file) {fclose(selections_file);selections_file=NULL;}
     if (selection_window) {g_array_free(selection_window,true);selection_window=NULL;}
     if (stable_contexts) {g_hash_table_destroy(stable_contexts);stable_contexts=NULL;}
@@ -833,6 +850,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         else if (!strcmp(kv[0], "roi-end") && parse_u64(kv[1], &roi_end)) {}
         else if (!strcmp(kv[0], "sync-operations")) sync_operations_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "sync-context-apply")) sync_context_apply = !strcmp(kv[1], "true");
+        else if (!strcmp(kv[0], "bbv-source")) {
+            if(!strcmp(kv[1],"tcg-tb"))tcg_tb_bbv=true;
+            else if(!strcmp(kv[1],"static"))tcg_tb_bbv=false;
+            else return -1;
+        }
         else if (!strcmp(kv[0], "static-blocks")) static_blocks_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "sync-ranges")) sync_ranges_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "barrier-markers")) barrier_markers_path = g_strdup(kv[1]);
@@ -856,7 +878,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         !g_str_has_prefix(info->target_name, "riscv")) {
         fprintf(stderr, "looppoint: require system RISC-V, two harts, target/workload, interval and valid app/marker ranges\n"); return -1;
     }
-    if (!roi_begin || !roi_end || !static_blocks_path || !sync_ranges_path ||
+    if (!roi_begin || !roi_end || (!tcg_tb_bbv && !static_blocks_path) || (tcg_tb_bbv && static_blocks_path) || !sync_ranges_path ||
         region_tolerance_pct > 50) return -1;
     if (loop_header_mode && (!loop_header_path || loop_marker_path || gem5_backedge_mode)) {
         fprintf(stderr, "looppoint-header: loop-header mode requires loop-headers and cannot mix marker modes\n");
@@ -875,11 +897,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         fprintf(stderr, "looppoint: barrier-markers require gem5-backedge discovery mode\n");
         return -1;
     }
+    if(tcg_tb_bbv)tb_features=lp_tb_registry_new();
     static_blocks=g_array_new(false,false,sizeof(StaticBlock));
     sync_ranges=g_array_new(false,false,sizeof(StaticBlock));
     const char *files[2]={static_blocks_path,sync_ranges_path};
     GArray *arrays[2]={static_blocks,sync_ranges};
     for(unsigned i=0;i<2;++i){
+        if(i==0 && tcg_tb_bbv)continue;
         FILE *f=fopen(files[i],"r");if(!f)return -1;char line[256];
         while(fgets(line,sizeof(line),f)){
             StaticBlock block;unsigned long long begin,end;
@@ -1080,9 +1104,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_translate, NULL);
     qemu_plugin_register_atexit_cb(id, at_exit, NULL);
     fprintf(regions_file,
-            "{\"type\":\"profile\",\"workload\":\"%s\",\"harts\":%u,\"interval\":%" PRIu64 ",\"tile_work\":%" PRIu64 ",\"app_begin\":\"0x%" PRIx64 "\",\"app_end\":\"0x%" PRIx64 "\",\"marker_begin\":\"0x%" PRIx64 "\",\"marker_end\":\"0x%" PRIx64 "\",\"privilege_filter\":\"riscv-user-mode\",\"boundary_mode\":\"%s\"}\n",
+            "{\"type\":\"profile\",\"workload\":\"%s\",\"harts\":%u,\"interval\":%" PRIu64 ",\"tile_work\":%" PRIu64 ",\"app_begin\":\"0x%" PRIx64 "\",\"app_end\":\"0x%" PRIx64 "\",\"marker_begin\":\"0x%" PRIx64 "\",\"marker_end\":\"0x%" PRIx64 "\",\"privilege_filter\":\"riscv-user-mode\",\"boundary_mode\":\"%s\",\"bbv_source\":\"%s\",\"bbv_identity\":\"%s\"}\n",
             workload, expected_harts, interval, tile_work_interval, app_begin, app_end, marker_begin,
-            marker_end, loop_header_mode ? "loop-header" : (gem5_backedge_mode ? "gem5-backedge" : "selected"));
+            marker_end, loop_header_mode ? "loop-header" : (gem5_backedge_mode ? "gem5-backedge" : "selected"),
+            tcg_tb_bbv?"tcg-tb":"static",tcg_tb_bbv?"riscv-tcg-tb-v1-content-sha256-64":"static-block-start-pc");
     fprintf(stderr, "looppoint: enabled workload=%s harts=%u interval=%" PRIu64 " app=[0x%" PRIx64 ",0x%" PRIx64 ") markers=[0x%" PRIx64 ",0x%" PRIx64 ")\n",
             workload, expected_harts, interval, app_begin, app_end, marker_begin, marker_end);
     return 0;

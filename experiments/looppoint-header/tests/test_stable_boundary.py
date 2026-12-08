@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from stable_boundary import classify_candidate_tiles, choose_boundary
+from lp_pipeline.maps.stability import classify_candidate_tiles, choose_boundary
 
 
 def discovery_run(bins, tile_bbv=None):

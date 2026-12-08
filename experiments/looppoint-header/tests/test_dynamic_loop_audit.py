@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from dynamic_loop_audit import audit_loops
+from lp_pipeline.validation.audit import audit_loops
 
 H='a'*64
 

@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from loop_progress import progress_evidence
+from lp_pipeline.validation.progress import progress_evidence
 
 class LoopProgress(unittest.TestCase):
     def test_pointer_traversal_reads_new_input(self):
@@ -60,7 +60,7 @@ if __name__=='__main__':unittest.main()
 
 class RetryProgress(unittest.TestCase):
     def test_lr_sc_failure_retry_is_kept(self):
-        from loop_progress import retry_evidence
+        from lp_pipeline.validation.progress import retry_evidence
         asm='''00000100 <update>:
  100: 1005a52f lr.w a0,(a1)
  104: 00150513 addi a0,a0,1

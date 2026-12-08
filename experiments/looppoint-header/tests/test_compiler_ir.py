@@ -48,9 +48,9 @@ class CompilerIRIntegration(unittest.TestCase):
 
     def test_final_elf_join_uses_ir_and_rejects_tampering_and_ambiguity(self):
         from unittest.mock import patch
-        from compiler_ir import sha,dump
-        from compiler_poll_candidates import discover_compiler
-        from scfg import export
+        from lp_pipeline.legacy.compiler_ir import sha,dump
+        from lp_pipeline.legacy.compiler_candidates import discover_compiler
+        from lp_pipeline.graphs.scfg import export
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);src=root/'generated.strange';obj=root/'wait.o';ir=root/'loops.jsonl';binary=root/'wait.elf'
             src.write_text('struct B { volatile int done; int n; }; void wait(struct B *b) { while(b->done != b->n) { /* syntax belongs to GCC */; } }')
@@ -66,11 +66,11 @@ class CompilerIRIntegration(unittest.TestCase):
             meta={'status':'COMPILER_IR_OBJECT_EQUIVALENCE_PASS','binary_sha256':sha(binary),'plugin':str(self.plugin),'plugin_sha256':sha(self.plugin),
                 'original_build_manifest':str(build),'original_build_manifest_sha256':sha(build),'artifacts':[artifact]}
             dump(manifest,meta)
-            with patch('poll_wait_candidates.empty_wait_conditions',side_effect=AssertionError('source parser invoked')):
+            with patch('lp_pipeline.legacy.poll_candidates.empty_wait_conditions',side_effect=AssertionError('source parser invoked')):
                 result=discover_compiler(manifest,root/'scfg/scfg.json',asm)
             self.assertEqual(len(result['candidates']),1)
             self.assertEqual(result['candidates'][0]['runtime_predicate']['target_kind'],'loop_invariant')
-            from dynamic_loop_audit import attach_compiler_conclusions
+            from lp_pipeline.validation.audit import attach_compiler_conclusions
             static_report={'loops':[{'header':result['candidates'][0]['header_pc'],'function':'wait'}]}
             attach_compiler_conclusions(static_report,json.loads((root/'scfg/scfg.json').read_text()),manifest)
             self.assertEqual(static_report['loops'][0]['static_conclusion'],'COMPILER_LOOP_RECORDED')
@@ -92,13 +92,13 @@ class CompilerIRIntegration(unittest.TestCase):
 
 class DefaultCompilerBackend(unittest.TestCase):
     def test_default_discovery_requires_ir_and_never_opens_source(self):
-        from poll_wait_candidates import discover
+        from lp_pipeline.legacy.poll_candidates import discover
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(FileNotFoundError,'compiler IR evidence required'):
                 discover(Path(tmp),'case')
 
     def test_machine_code_mutation_is_detected_by_object_equivalence(self):
-        from compiler_ir import allocated_sections
+        from lp_pipeline.legacy.compiler_ir import allocated_sections
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);src=root/'work.c';a=root/'a.o';b=root/'b.o'
             src.write_text('int f(void) { return 1; }')
