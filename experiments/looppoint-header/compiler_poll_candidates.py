@@ -9,7 +9,7 @@ import re
 from compiler_ir import sha,dump
 from dcfg_loops import analyze_dcfg
 from poll_wait_candidates import pure_poll_bodies
-from static_mark_map import _parse_disassembly,CONDITIONAL_BRANCHES
+from elf_decode import parse_disassembly as _parse_disassembly, CONDITIONAL_BRANCHES
 
 
 def compiler_predicate(loop):

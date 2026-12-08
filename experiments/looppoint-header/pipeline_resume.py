@@ -97,7 +97,7 @@ def execute(command,out,label):
     return code
 
 
-def profile(a,w,rep,phase,boundary=None):
+def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
     source=a.prior/'validation'/w
     out=a.root/phase/w/f'rep-{rep:03d}';out.mkdir(parents=True,exist_ok=False)
     static=source/'static-v3'/w;mapping=load(static/'map-summary.json')
@@ -122,10 +122,11 @@ def profile(a,w,rep,phase,boundary=None):
         f'sync-operations={static}/sync-operations.tsv','sync-context-apply=true']
     if boundary:opts += [f'stable-map={maps}/stable-map.tsv','region-tolerance-pct=3']
     command=common(a.qemu,a.tcg)+['-M','nemu','-bios',str(firmware),'-plugin',','.join(opts),'-serial','file:'+str(out/'uart.log')]
+    for extra in extra_plugins:command+=['-plugin',extra]
     identity={'binary_sha256':mapping['binary_sha256'],'firmware_sha256':sha(firmware),'qemu':str(a.qemu),'qemu_sha256':sha(a.qemu),
         'plugin_sha256':sha(plugin),'harts':2,'tcg':a.tcg,'argv':image['argv'],'image_argv':image['argv'],'image_stdin':image.get('stdin'),
         'filter_map_sha256':sha(active),'candidate_filter_map_sha256':sha(static/'static-filter-ranges.tsv'),
-        'sync_operations_sha256':sha(static/'sync-operations.tsv'),'sync_context_apply':True,'source':str(source),'binary':mapping['binary']}
+        'sync_operations_sha256':sha(static/'sync-operations.tsv'),'sync_context_apply':True,'source':str(source),'binary':mapping['binary'],'extra_plugins':list(extra_plugins)}
     dump(out/'identity.json',identity)
     rc=execute(command,out,'qemu');uart=(out/'uart.log').read_text(errors='replace')
     region_path=out/'profile/looppoint-regions.jsonl';region_rows=[r for r in rows(region_path) if r.get('type')=='region'];footers=[r for r in rows(region_path) if r.get('type')=='complete']
@@ -200,6 +201,60 @@ def replay(a,w,key,record,rep,meta):
     dump(out/'result.json',result);return result
 
 
+def complete_from_profiles(a,w,dirs,*,loop_audit=None,stop_after='performance'):
+    source=a.prior/'validation'/w;static=source/'static-v3'/w
+    sys.path.insert(0,str(MIDDLE));from looppoint_middle import run_middle_stage
+    from single_region_cluster import cluster_single_region
+    reference=dirs[0]/'profile/looppoint-regions.jsonl';rs=[x for x in rows(reference) if x.get('type')=='region'];cluster=a.root/'clusters'/w
+    cluster_receipt=a.root/'clusters'/f'{w}.receipt.json'
+    if cluster_receipt.exists():
+        receipt=load(cluster_receipt)
+        if receipt['source_profile_sha256']!=sha(reference) or any(sha(p)!=digest for p,digest in receipt['outputs'].items()):
+            raise ValueError('cluster evidence changed')
+    else:
+        if len(rs)==1:cluster_single_region(reference,cluster,w)
+        else:run_middle_stage(profile_path=reference,output_dir=cluster,simpoint_bin=str(BASE/'simpoint-looppoint-validation/bin/simpoint'),warmup_regions=3)
+        dump(cluster_receipt,{'source_profile_sha256':sha(reference),
+            'outputs':{str(p):sha(p) for p in cluster.iterdir() if p.is_file()}})
+    metadata=load(cluster/'looppoint.json');stage(a.root,w,'CLUSTER_COMPLETE',regions=len(rs),representatives=len(metadata))
+    if stop_after=='regions':return {'workload':w,'status':'REGIONS_CLUSTERED','regions':len(rs),'representatives':len(metadata)}
+    # Only a hash-bound prewritten read-only review may admit checkpoint targets.
+    review=load(a.root/'reviews'/f'{w}.json')
+    if review['blocking_findings'] or review['map_modified_by_review'] or (loop_audit is not None and loop_audit['counts']['requires_dynamic_review']):raise ValueError('review blocks checkpoints')
+    for p,digest in review['input_sha256'].items():
+        if sha(p)!=digest:raise ValueError('reviewed source changed')
+    targets={}
+    for record in metadata.values():
+        marker=(record.get('warmup') or {}).get('start',record['simulation']['start']);rid=str(record['checkpoint_region'])
+        if rid in targets and targets[rid]!=marker:raise ValueError('conflicting W')
+        targets[rid]=marker
+    stage(a.root,w,'CHECKPOINT_RUNNING',tasks=len(targets))
+    checkpoints={}
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        fs={pool.submit(checkpoint,a,w,rid,marker):rid for rid,marker in targets.items()}
+        for f in as_completed(fs):checkpoints[fs[f]]=f.result()
+    stage(a.root,w,'CHECKPOINT_RESTORE_COMPLETE',checkpoints=len(checkpoints))
+    for record in metadata.values():record['checkpoint']=str(checkpoints[str(record['checkpoint_region'])])
+    mapping=load(static/'map-summary.json');jobs=[(key,record,i) for key,record in metadata.items() for i in range(2)]
+    stage(a.root,w,'REPLAY_RUNNING',tasks=len(jobs))
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        results=[f.result() for f in as_completed([pool.submit(replay,a,w,key,record,i,mapping) for key,record,i in jobs])]
+    dump(a.root/'replay'/w/'summary.json',{'results':results,'numeric_correctness':'PASS' if all(x['numeric_correctness']=='PASS' for x in results) else 'NOT_VALIDATED',
+        'endpoint_exit_pass':all(x['status']=='ENDPOINT_EXIT_PASS' for x in results),'performance_accuracy':'NOT_VALIDATED'})
+    if any(x['status']!='ENDPOINT_EXIT_PASS' for x in results):raise ValueError('fixed marker replay failed')
+    from qemu_roi_compare import compare_workload
+    compare_workload(a.root,w,canonical_repetitions=len(dirs))
+    if stop_after=='checkpoints':return {'workload':w,'status':'CHECKPOINTS_RESTORED_REPLAYED','checkpoints':len(checkpoints),'replays':len(results)}
+    from run_roi_performance import continue_workload
+    performance=continue_workload(a.root,w,getattr(a,'performance_backend',None))
+    readiness_path=a.root/'roi-performance'/w/'comparison.json'
+    stage(a.root,w,'QEMU_REPLAY_PASS_PERFORMANCE_BLOCKED' if performance['status'].startswith('BLOCKED') else 'PERFORMANCE_MEASURED',
+        representatives=len(metadata),checkpoints=len(checkpoints),replays=len(results),
+        performance_status=performance['status'],performance_readiness=str(readiness_path),
+        numeric_correctness='PASS' if all(x['numeric_correctness']=='PASS' for x in results) else 'NOT_VALIDATED')
+    return {'workload':w,'status':'QEMU_STAGES_FINISHED','checkpoints':len(checkpoints),'replays':len(results)}
+
+
 def workload(a,w):
     try:
         source=a.prior/'validation'/w;static=source/'static-v3'/w
@@ -225,46 +280,7 @@ def workload(a,w):
         loop_audit['graph_reference_execution']='Historical same-ELF DCFG inventory only; current exact work comes from fresh profiles. Entries/backedges are reference-only.'
         dump(a.root/'dynamic-audit'/w/'audit.json',loop_audit)
         dump(a.root/'dynamic-audit'/w/'probe-request.json',loop_audit['probe_request'])
-        sys.path.insert(0,str(MIDDLE));from looppoint_middle import run_middle_stage
-        from single_region_cluster import cluster_single_region
-        reference=dirs[0]/'profile/looppoint-regions.jsonl';rs=[x for x in rows(reference) if x.get('type')=='region'];cluster=a.root/'clusters'/w
-        if len(rs)==1:cluster_single_region(reference,cluster,w)
-        else:run_middle_stage(profile_path=reference,output_dir=cluster,simpoint_bin=str(BASE/'simpoint-looppoint-validation/bin/simpoint'),warmup_regions=3)
-        metadata=load(cluster/'looppoint.json');stage(a.root,w,'CLUSTER_COMPLETE',regions=len(rs),representatives=len(metadata))
-        # Only a hash-bound prewritten read-only review may admit checkpoint targets.
-        review=load(a.root/'reviews'/f'{w}.json')
-        if review['blocking_findings'] or review['map_modified_by_review'] or loop_audit['counts']['requires_dynamic_review']:raise ValueError('review blocks checkpoints')
-        for p,digest in review['input_sha256'].items():
-            if sha(p)!=digest:raise ValueError('reviewed source changed')
-        targets={}
-        for record in metadata.values():
-            marker=(record.get('warmup') or {}).get('start',record['simulation']['start']);rid=str(record['checkpoint_region'])
-            if rid in targets and targets[rid]!=marker:raise ValueError('conflicting W')
-            targets[rid]=marker
-        stage(a.root,w,'CHECKPOINT_RUNNING',tasks=len(targets))
-        checkpoints={}
-        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            fs={pool.submit(checkpoint,a,w,rid,marker):rid for rid,marker in targets.items()}
-            for f in as_completed(fs):checkpoints[fs[f]]=f.result()
-        stage(a.root,w,'CHECKPOINT_RESTORE_COMPLETE',checkpoints=len(checkpoints))
-        for record in metadata.values():record['checkpoint']=str(checkpoints[str(record['checkpoint_region'])])
-        mapping=load(static/'map-summary.json');jobs=[(key,record,i) for key,record in metadata.items() for i in range(2)]
-        stage(a.root,w,'REPLAY_RUNNING',tasks=len(jobs))
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            results=[f.result() for f in as_completed([pool.submit(replay,a,w,key,record,i,mapping) for key,record,i in jobs])]
-        dump(a.root/'replay'/w/'summary.json',{'results':results,'numeric_correctness':'PASS' if all(x['numeric_correctness']=='PASS' for x in results) else 'NOT_VALIDATED',
-            'endpoint_exit_pass':all(x['status']=='ENDPOINT_EXIT_PASS' for x in results),'performance_accuracy':'NOT_VALIDATED'})
-        if any(x['status']!='ENDPOINT_EXIT_PASS' for x in results):raise ValueError('fixed marker replay failed')
-        from qemu_roi_compare import compare_workload
-        compare_workload(a.root,w)
-        from run_roi_performance import continue_workload
-        performance=continue_workload(a.root,w,getattr(a,'performance_backend',None))
-        readiness_path=a.root/'roi-performance'/w/'comparison.json'
-        stage(a.root,w,'QEMU_REPLAY_PASS_PERFORMANCE_BLOCKED' if performance['status'].startswith('BLOCKED') else 'PERFORMANCE_MEASURED',
-            representatives=len(metadata),checkpoints=len(checkpoints),replays=len(results),
-            performance_status=performance['status'],performance_readiness=str(readiness_path),
-            numeric_correctness='PASS' if all(x['numeric_correctness']=='PASS' for x in results) else 'NOT_VALIDATED')
-        return {'workload':w,'status':'QEMU_STAGES_FINISHED','checkpoints':len(checkpoints),'replays':len(results)}
+        return complete_from_profiles(a,w,dirs,loop_audit=loop_audit)
     except Exception as error:
         status='BLOCKED_LOOP_REVIEW' if str(error)=='review blocks checkpoints' else 'FAIL'
         stage(a.root,w,status,error=repr(error));return {'workload':w,'status':status,'error':repr(error)}

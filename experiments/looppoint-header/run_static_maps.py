@@ -4,18 +4,15 @@ import argparse
 import hashlib
 import json
 import subprocess
-import sys
 from pathlib import Path
+
+from audit_barrier_markers import audit as audit_barriers
+from scfg import build_scfg
+from static_filter_map import _parse_symbols, build_static_filter_map
+from static_mark_map import build_mark_map, sha256
 
 HERE = Path(__file__).resolve().parent
 PIPELINE = Path("/nfs/home/zhengzhongqiang/WorkL3Prefetch/looppoint-experiments/20261118-splash2-riscv-test")
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(PIPELINE))
-from audit_barrier_markers import audit as audit_barriers
-from static_filter_map import build_static_filter_map
-from static_mark_map import build_mark_map, sha256
-from splash2_pipeline import (basic_block_ranges, find_roi_boundaries,
-                              parse_nm_symbols, parse_objdump)
 
 
 def _load_legacy_ranges(path):
@@ -38,28 +35,51 @@ def _write_json(path, value):
 
 
 def derive_runtime_artifacts(workload, binary, binary_hash, symbols_text, disassembly_text):
-    """Create QEMU ROI/basic-block inputs directly from the final ELF."""
-    instructions = parse_objdump(disassembly_text)
-    symbols = parse_nm_symbols(symbols_text)
-    if not instructions or not symbols:
-        raise ValueError("ELF disassembly/symbol table is empty")
-    roi_begin, roi_end = find_roi_boundaries(instructions, symbols)
-    ranges = basic_block_ranges(instructions, symbols)
-    app_begin = min(row.pc for row in instructions)
-    app_end = max(row.pc + row.size for row in instructions)
+    """Project the SCFG blocks onto the BBV profiler's runtime table."""
+    graph = build_scfg(disassembly_text, binary_hash)
+    symbols = _parse_symbols(symbols_text)
+    calls_by_target = {}
+    for transfer in graph["transfers"]:
+        if transfer["kind"] == "call" and transfer.get("target_pc") is not None:
+            calls_by_target.setdefault(transfer["target_pc"], []).append(transfer["pc"])
+
+    roi_calls = []
+    for hook in ("__parsec_roi_begin", "__parsec_roi_end"):
+        if hook not in symbols:
+            raise ValueError(f"missing ROI hook symbol: {hook}")
+        target = hex(symbols[hook][0])
+        sites = calls_by_target.get(target, [])
+        if len(sites) != 1:
+            raise ValueError(f"expected one call to {hook}, found {len(sites)}")
+        roi_calls.append(sites[0])
+
+    begin_call, end_call = roi_calls
+    call_blocks = {node["terminator_pc"]: node for node in graph["nodes"]
+                   if node["terminator_kind"] == "call"}
+    roi_begin = call_blocks[begin_call]["end"]
+    if not any(edge["kind"] == "call_return" and
+               edge["src"] == call_blocks[begin_call]["id"] and edge["dst"] == roi_begin
+               for edge in graph["edges"]):
+        raise ValueError("ROI begin call has no return-site block")
+
+    ranges = sorted((int(node["begin"], 16), int(node["end"], 16),
+                     len(node["instruction_pcs"])) for node in graph["nodes"])
+    app_begin = ranges[0][0]
+    app_end = max(end for _, end, _ in ranges)
     summary = {
         "status": "PASS", "workload": workload, "binary": str(Path(binary).resolve()),
         "binary_sha256": binary_hash, "harts": 2,
         "app_begin": f"0x{app_begin:x}", "app_end": f"0x{app_end:x}",
-        "roi_begin": f"0x{roi_begin:x}", "roi_begin_policy": "return PC after __parsec_roi_begin call",
-        "roi_end": f"0x{roi_end:x}", "roi_end_policy": "call PC before __parsec_roi_end",
-        "static_instruction_count": len(instructions),
+        "roi_begin": roi_begin, "roi_begin_policy": "return PC after __parsec_roi_begin call",
+        "roi_end": end_call, "roi_end_policy": "call PC before __parsec_roi_end",
+        "static_instruction_count": sum(count for _, _, count in ranges),
         "basic_block_count": len(ranges),
+        "basic_block_source": "scfg.build_scfg",
         "map_derivation": "final ELF nm/objdump; no historical map input",
     }
     return summary, ranges
 
-def generate_workload(map_dir, source_dir, rules, output_dir, workload=None):
+def generate_workload(map_dir, source_dir, rules, output_dir, workload=None, *, discover_loopheads=True):
     source_dir, output_dir = Path(source_dir), Path(output_dir)
     map_dir = Path(map_dir) if map_dir else None
     summary = json.loads((map_dir / "map-summary.json").read_text()) if map_dir else {}
@@ -103,7 +123,7 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None):
         build_evidence = json.loads(build_manifest_path.read_text())
         if build_evidence["binary_sha256"] != binary_hash:
             raise ValueError("compiler evidence/final ELF hash mismatch")
-        from static_mark_map import _parse_disassembly
+        from elf_decode import parse_disassembly as _parse_disassembly
         parsed = _parse_disassembly(disassembly)
         operations = {row["symbol"]: row for row in build_evidence["operations"]}
         returns = []
@@ -123,7 +143,7 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None):
                 for begin, end, count in block_ranges))
     marks = build_mark_map(binary=str(binary.resolve()), binary_sha256=binary_hash,
                            headers=headers, barriers=barriers,
-                           disassembly=disassembly)
+                           disassembly=disassembly, discover_loopheads=discover_loopheads)
     legacy = _load_legacy_ranges(map_dir / "sync-ranges.tsv") if map_dir and (map_dir / "sync-ranges.tsv").exists() else []
     filters = build_static_filter_map(binary=str(binary.resolve()),
                                       binary_sha256=binary_hash, rules=rules,
@@ -134,6 +154,7 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None):
                                       source_root=source_dir)
     _write_json(output_dir / "static-mark-map.json", marks)
     _write_json(output_dir / "static-filter-candidates.json", filters)
+    _write_json(output_dir / "static-filter-map.json", filters)
     if build_evidence:
         op_ranges = {}
         for row in filters["candidates"]:
@@ -150,7 +171,7 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None):
         "workload": workload,
         "binary": str(binary.resolve()),
         "binary_sha256": binary_hash,
-        "loophead_source": "elf-cfg-natural-loop",
+        "loophead_source": "elf-cfg-natural-loop" if discover_loopheads else "separate-discovery-stage",
         "runtime_map_source": "final-elf-derived-roi-and-basic-blocks",
         "runtime_map_summary": str((output_dir / "map-summary.json").resolve()),
         "runtime_static_blocks": str((output_dir / "static-blocks.tsv").resolve()),

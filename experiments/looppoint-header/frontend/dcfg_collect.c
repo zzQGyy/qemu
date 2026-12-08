@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Passive SCFG-aligned DCFG and targeted poll publication collector. */
+/* Passive static-block or TB instruction graph and targeted poll collector. */
 #include <qemu-plugin.h>
 #include <glib.h>
 #include <inttypes.h>
@@ -28,6 +28,9 @@ typedef struct {uint64_t value;} LastLoad;
 typedef struct {uint64_t left,right;} LastTest;
 typedef struct {uint64_t address,value,thread,pc,seq,probe_seq;unsigned size;bool probe_watch;} Publication;
 static GArray *blocks;
+static GHashTable *instruction_nodes,*observed_pcs,*observed_entries,*entry_functions;
+static bool instruction_mode;
+static uint64_t code_changes;
 static GHashTable *threads,*edges,*visits,*poll_pcs,*watched,*last_loads,*last_tests,*instruction_counts,*probe_pcs,*probe_reads,*probe_stores,*probe_tests;
 static GPtrArray *allocated;
 static GMutex mutex;
@@ -77,16 +80,13 @@ static void poll_event(const char *event,Thread*t,const Insn*x) {
 #include "dcfg_probe.h"
 static void init(unsigned hart,void *unused) {
     (void)unused;if(hart>=HARTS)return;
-    static const char *abi[32]={"zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5","a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"};
     GArray *regs=qemu_plugin_get_registers();
     for(guint i=0;i<regs->len;i++){
         qemu_plugin_reg_descriptor*r=&g_array_index(regs,qemu_plugin_reg_descriptor,i);
-        for(unsigned reg=1;reg<32;reg++) {
-            char numeric[8];snprintf(numeric,sizeof(numeric),"x%u",reg);
-            if(!strcmp(r->name,abi[reg])||!strcmp(r->name,numeric))gpr[hart][reg]=r->handle;
-        }
+        int reg=lp_dcfg_register_number(r->name);
+        if(reg>0)gpr[hart][reg]=r->handle;
         if(!strcmp(r->name,"priv"))priv[hart]=r->handle;
-        if(!strcmp(r->name,"tp")||!strcmp(r->name,"x4"))tp[hart]=r->handle;
+        if(reg==4)tp[hart]=r->handle;
     }
     g_array_free(regs,TRUE);regbuf[hart]=g_byte_array_new();
 }
@@ -109,6 +109,16 @@ static void exec(unsigned hart,void *data) {
         if(other!=hart && current[other]==t)current[other]=NULL;
     }
     current[hart]=t;
+    if(instruction_mode){
+        if(lp_dcfg_observed_entry(t->have,t->kind,t->function,x->function,
+                g_hash_table_contains(entry_functions,&x->function))){
+            uint64_t *saved=g_new(uint64_t,1);*saved=x->pc;
+            g_hash_table_add(observed_entries,saved);
+            saved=g_new(uint64_t,1);*saved=x->function;g_hash_table_add(entry_functions,saved);
+        }
+        uint64_t *saved=g_new(uint64_t,1);*saved=x->pc;
+        g_hash_table_add(observed_pcs,saved);
+    }
     Visit ikey={t->id,x->block};uint64_t *icount=g_hash_table_lookup(instruction_counts,&ikey);
     if(!icount){Visit *saved=g_memdup2(&ikey,sizeof(ikey));icount=g_new0(uint64_t,1);g_hash_table_insert(instruction_counts,saved,icount);}(*icount)++;
     probe_exec(hart,t,x);
@@ -197,14 +207,23 @@ static void translate(struct qemu_plugin_tb *tb,void *unused) {
     (void)unused;bool instrumented=false;
     for(size_t i=0;i<qemu_plugin_tb_n_insns(tb);i++){
         struct qemu_plugin_insn*q=qemu_plugin_tb_get_insn(tb,i);uint64_t pc=qemu_plugin_insn_vaddr(q);Block*b=block_at(pc);
-        if(!b)continue;
-        instrumented=true;Insn*x=g_new0(Insn,1);x->pc=pc;x->block=b->begin;x->function=b->function;x->size=qemu_plugin_insn_size(q);
+        if(!b){
+            qemu_plugin_register_vcpu_insn_exec_cb(q,outside,QEMU_PLUGIN_CB_NO_REGS,NULL);
+            continue;
+        }
+        instrumented=true;Insn*x=g_new0(Insn,1);x->pc=pc;x->block=instruction_mode?pc:b->begin;x->function=b->function;x->size=qemu_plugin_insn_size(q);
         uint8_t bytes[4]={0};if(x->size>4||qemu_plugin_insn_data(q,bytes,x->size)!=x->size){g_free(x);continue;}
         for(unsigned j=0;j<x->size;j++)x->op|=(uint32_t)bytes[j]<<(8*j);
         x->kind=control_kind(x->op,x->size);
         x->poll=GPOINTER_TO_UINT(g_hash_table_lookup(poll_pcs,&pc));
         x->probe=GPOINTER_TO_UINT(g_hash_table_lookup(probe_pcs,&pc));
-        g_mutex_lock(&mutex);g_ptr_array_add(allocated,x);g_mutex_unlock(&mutex);
+        g_mutex_lock(&mutex);
+        if(instruction_mode){
+            Insn *prior=g_hash_table_lookup(instruction_nodes,&pc);
+            if(prior&&(prior->op!=x->op||prior->size!=x->size||prior->function!=x->function))code_changes++;
+            if(!prior){uint64_t *saved=g_new(uint64_t,1);*saved=pc;g_hash_table_insert(instruction_nodes,saved,x);}
+        }
+        g_ptr_array_add(allocated,x);g_mutex_unlock(&mutex);
         qemu_plugin_register_vcpu_insn_exec_cb(q,exec,QEMU_PLUGIN_CB_R_REGS,x);
         qemu_plugin_register_vcpu_mem_cb(q,memory,QEMU_PLUGIN_CB_NO_REGS,QEMU_PLUGIN_MEM_RW,x);
     }
@@ -214,10 +233,19 @@ static void finish(void *unused) {
     (void)unused;g_mutex_lock(&mutex);char *path=g_build_filename(out_dir,"dcfg.json",NULL);FILE*f=fopen(path,"w");g_free(path);
     if(!f)g_error("cannot write DCFG");
     fprintf(f,"{\"schema_version\":1,\"binary_sha256\":\"%s\",\"complete\":%s,\"edge_coverage\":\"all_control_flow\",\"thread_identity\":\"guest TLS tp within single target process contract\",\"missing_registers\":%"PRIu64",\"unknown_blocks\":%"PRIu64",\"call_stack_diagnostics\":%"PRIu64",\"edges\":[",binary_hash,complete?"true":"false",missing_regs,unknown_blocks,stack_errors);
+    /* The header opened edges; prepend no artificial static transfers here. */
     GHashTableIter iter;gpointer key,val;bool first=true;g_hash_table_iter_init(&iter,edges);
     while(g_hash_table_iter_next(&iter,&key,&val)){
         Edge*e=key;fprintf(f,"%s{\"src\":\"0x%"PRIx64"\",\"dst\":\"0x%"PRIx64"\",\"kind\":\"%s\",\"thread_id\":\"0x%"PRIx64"\",\"context\":\"0x%"PRIx64"\",\"count\":%"PRIu64"}",first?"":",",e->src,e->dst,edge_name(e->kind),e->thread,e->context,*(uint64_t*)val);first=false;
     }
+    fprintf(f,"],\"collection_mode\":\"%s\",\"code_changes\":%"PRIu64",\"nodes\":[",instruction_mode?"instruction":"static",code_changes);
+    first=true;g_hash_table_iter_init(&iter,instruction_nodes);
+    while(g_hash_table_iter_next(&iter,&key,&val)){
+        Insn*x=val;if(!g_hash_table_contains(observed_pcs,key))continue;
+        fprintf(f,"%s{\"id\":\"0x%"PRIx64"\",\"begin\":\"0x%"PRIx64"\",\"end\":\"0x%"PRIx64"\",\"function\":\"0x%"PRIx64"\",\"instruction_pcs\":[\"0x%"PRIx64"\"],\"terminator_pc\":\"0x%"PRIx64"\",\"opcode\":\"0x%x\",\"size\":%u}",first?"":",",x->pc,x->pc,x->pc+x->size,x->function,x->pc,x->pc,x->op,x->size);first=false;
+    }
+    fprintf(f,"],\"entry_nodes\":[");first=true;g_hash_table_iter_init(&iter,observed_entries);
+    while(g_hash_table_iter_next(&iter,&key,&val)){fprintf(f,"%s\"0x%"PRIx64"\"",first?"":",",*(uint64_t*)key);first=false;}
     fprintf(f,"],\"visits\":[");first=true;g_hash_table_iter_init(&iter,visits);
     while(g_hash_table_iter_next(&iter,&key,&val)){Visit*v=key;fprintf(f,"%s{\"block\":\"0x%"PRIx64"\",\"thread_id\":\"0x%"PRIx64"\",\"count\":%"PRIu64"}",first?"":",",v->block,v->thread,*(uint64_t*)val);first=false;}
     fprintf(f,"],\"instruction_count_semantics\":\"user_target_instruction_callbacks\",\"instruction_counts\":[");first=true;
@@ -230,16 +258,24 @@ static void finish(void *unused) {
 }
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t *info,int argc,char **argv) {
     if(!info->system_emulation||!g_str_has_prefix(info->target_name,"riscv"))return -1;
-    const char*block_path=NULL,*poll_path=NULL,*probe_path=NULL;
+    const char*block_path=NULL,*poll_path=NULL,*probe_path=NULL,*function_path=NULL;
     for(int i=0;i<argc;i++){gchar**kv=g_strsplit(argv[i],"=",2);if(!kv[1])return -1;
-        if(!strcmp(kv[0],"blocks"))block_path=g_strdup(kv[1]);else if(!strcmp(kv[0],"polls"))poll_path=g_strdup(kv[1]);
+        if(!strcmp(kv[0],"mode")){if(strcmp(kv[1],"instruction"))return -1;instruction_mode=true;}
+        else if(!strcmp(kv[0],"functions"))function_path=g_strdup(kv[1]);
+        else if(!strcmp(kv[0],"blocks"))block_path=g_strdup(kv[1]);else if(!strcmp(kv[0],"polls"))poll_path=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"probe-pcs"))probe_path=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"probe-events-limit"))probe_limit=number(kv[1]);
         else if(!strcmp(kv[0],"out"))out_dir=g_strdup(kv[1]);else if(!strcmp(kv[0],"binary-hash"))binary_hash=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"roi-begin"))roi_begin=number(kv[1]);else if(!strcmp(kv[0],"roi-end"))roi_end=number(kv[1]);else return -1;
         g_strfreev(kv);
     }
+    if(instruction_mode){if(block_path||!function_path)return -1;block_path=function_path;}
+    else if(function_path)return -1;
     if(!block_path||!out_dir||!binary_hash||strlen(binary_hash)!=64||!roi_begin||!roi_end)return -1;
+    entry_functions=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+    instruction_nodes=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+    observed_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+    observed_entries=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
     g_mkdir_with_parents(out_dir,0755);blocks=g_array_new(false,false,sizeof(Block));FILE*f=fopen(block_path,"r");if(!f)return -1;
     Block b;while(fscanf(f,"%"SCNx64" %"SCNx64" %"SCNx64,&b.begin,&b.end,&b.function)==3){if(b.end<=b.begin||(blocks->len&&g_array_index(blocks,Block,blocks->len-1).end>b.begin))return -1;g_array_append_val(blocks,b);}fclose(f);
     threads=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,g_free);edges=g_hash_table_new_full(edge_hash,edge_equal,g_free,g_free);visits=g_hash_table_new_full(visit_hash,visit_equal,g_free,g_free);

@@ -5,7 +5,7 @@ are supported. Pointer traversal additionally needs distinct runtime addresses.
 All other patterns stay UNKNOWN/KEEP; stores/atomics alone are never proofs.
 """
 import re
-from static_mark_map import _parse_disassembly, CONDITIONAL_BRANCHES
+from elf_decode import parse_disassembly as _parse_disassembly, CONDITIONAL_BRANCHES
 
 LOADS={'ld','lw','lwu','lh','lhu','lb','lbu'}
 INTEGER_OPS={'add','addw','sub','subw','mul','mulw','xor','or','and'}

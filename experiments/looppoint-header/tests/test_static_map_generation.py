@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scfg import build_scfg
 from static_mark_map import build_mark_map
 from static_filter_map import build_static_filter_map
 from run_static_maps import derive_runtime_artifacts
@@ -61,6 +62,31 @@ class RuntimeArtifactTests(unittest.TestCase):
         self.assertEqual(summary["roi_end"], "0x1004")
         self.assertTrue(blocks)
         self.assertEqual(summary["map_derivation"], "final ELF nm/objdump; no historical map input")
+
+    def test_bbv_uses_scfg_blocks_including_system_and_trap_boundaries(self):
+        symbols = "2000 4 T __parsec_roi_begin\n2010 4 T __parsec_roi_end\n"
+        disassembly = """
+1000 <main>:
+ 1000: 000010ef jal 2000 <__parsec_roi_begin>
+ 1004: 00000073 ecall
+ 1008: 9002     ebreak
+ 100a: 007010ef jal 2010 <__parsec_roi_end>
+ 100e: 8082     ret
+2000 <__parsec_roi_begin>:
+ 2000: 00008067 ret
+2010 <__parsec_roi_end>:
+ 2010: 00008067 ret
+"""
+        summary, ranges = derive_runtime_artifacts(
+            "fixture", "/tmp/fixture.elf", ELF_HASH, symbols, disassembly)
+        graph = build_scfg(disassembly, ELF_HASH)
+        self.assertEqual(ranges, [(int(node["begin"], 16), int(node["end"], 16),
+                                   len(node["instruction_pcs"])) for node in graph["nodes"]])
+        self.assertEqual(ranges[:5], [(0x1000, 0x1004, 1), (0x1004, 0x1008, 1),
+                                      (0x1008, 0x100a, 1), (0x100a, 0x100e, 1),
+                                      (0x100e, 0x1010, 1)])
+        self.assertEqual(summary["roi_begin"], "0x1004")
+        self.assertEqual(summary["roi_end"], "0x100a")
 
 
 class StaticMarkMapTests(unittest.TestCase):

@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from static_mark_map import sha256
 from static_filter_map import _parse_symbols
-from static_mark_map import _parse_disassembly
+from elf_decode import parse_disassembly as _parse_disassembly
 
 
 def verify_batch(root):

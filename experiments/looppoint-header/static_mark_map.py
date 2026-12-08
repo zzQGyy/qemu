@@ -11,15 +11,14 @@ import re
 from pathlib import Path
 
 
-DIRECTIVE = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{4,8}))\s+(.+?)\s*$")
-LABEL = re.compile(r"^\s*([0-9a-fA-F]+)\s+<([^>]+)>:\s*$")
-TARGET = re.compile(r"\b([0-9a-fA-F]+)\s+<([^>]+)>")
+# Re-export parser names for existing consumers of static_mark_map.
+from elf_decode import (DIRECTIVE, LABEL, TARGET, CONDITIONAL_BRANCHES,
+                        parse_disassembly as _parse_disassembly, mark_successors)
+from cfg_graph import adjacency, natural_loops
+
+
 CREATE_NAMES = {"pthread_create", "__pthread_create", "__pthread_create_2_1"}
 JOIN_NAMES = {"pthread_join", "__pthread_join", "___pthread_join"}
-CONDITIONAL_BRANCHES = {
-    "beq", "bne", "blt", "bge", "bltu", "bgeu", "c.beqz", "c.bnez",
-    "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
-}
 
 
 def sha256(path):
@@ -44,39 +43,6 @@ def _format_pc(value):
     return f"0x{value:x}"
 
 
-def _parse_disassembly(text):
-    instructions = []
-    current_function = None
-    for line in text.splitlines():
-        label = LABEL.match(line)
-        if label:
-            current_function = label.group(2).split("+", 1)[0]
-            continue
-        match = DIRECTIVE.match(line)
-        if not match:
-            continue
-        pc = int(match.group(1), 16)
-        encoding = match.group(2)
-        fields = match.group(3).split(None, 1)
-        if not fields:
-            continue
-        mnemonic = fields[0].lower()
-        operands = fields[1] if len(fields) > 1 else ""
-        target = TARGET.search(operands)
-        instructions.append({
-            "pc": pc,
-            "size": len(encoding) // 2,
-            "opcode": int(encoding, 16),
-            "mnemonic": mnemonic,
-            "operands": operands,
-            "target_pc": int(target.group(1), 16) if target else None,
-            "target_name": target.group(2).split("+", 1)[0] if target else None,
-            "function": current_function,
-            "source_line": line.rstrip(),
-        })
-    return instructions
-
-
 def discover_loop_headers(disassembly):
     """Discover natural-loop headers from ELF disassembly using CFG dominance.
 
@@ -96,60 +62,13 @@ def discover_loop_headers(disassembly):
         by_pc = {row["pc"]: row for row in rows}
         pcs = set(by_pc)
         successors = {pc: set() for pc in pcs}
-        predecessors = {pc: set() for pc in pcs}
         rejected = None
         for ins in rows:
-            pc, next_pc = ins["pc"], ins["pc"] + ins["size"]
-            op = ins["opcode"]
-            fallthrough = {next_pc} & pcs
-            if op & 3 == 3:
-                opcode, rd, rs1 = op & 0x7f, (op >> 7) & 31, (op >> 15) & 31
-                if opcode == 0x63:  # conditional branch
-                    if ins["target_pc"] is None:
-                        rejected = (pc, ins["source_line"])
-                        break
-                    successors[pc] = fallthrough | ({ins["target_pc"]} & pcs)
-                elif opcode == 0x6f:  # jal: call or direct jump
-                    if rd in (1, 5):
-                        successors[pc] = fallthrough
-                    elif ins["target_pc"] is None:
-                        rejected = (pc, ins["source_line"])
-                        break
-                    else:
-                        successors[pc] = {ins["target_pc"]} & pcs
-                elif opcode == 0x67:  # jalr: call, return, or unknown jump
-                    if rd in (1, 5):
-                        successors[pc] = fallthrough
-                    elif rd == 0 and rs1 in (1, 5) and (op >> 20) == 0:
-                        successors[pc] = set()
-                    else:
-                        rejected = (pc, ins["source_line"])
-                        break
-                else:
-                    successors[pc] = fallthrough
-            else:
-                quadrant, funct = op & 3, (op >> 13) & 7
-                if quadrant == 1 and funct == 5:  # c.j
-                    if ins["target_pc"] is None:
-                        rejected = (pc, ins["source_line"])
-                        break
-                    successors[pc] = {ins["target_pc"]} & pcs
-                elif quadrant == 1 and funct in (6, 7):  # c.beqz/c.bnez
-                    if ins["target_pc"] is None:
-                        rejected = (pc, ins["source_line"])
-                        break
-                    successors[pc] = fallthrough | ({ins["target_pc"]} & pcs)
-                elif quadrant == 2 and funct == 4 and op & 0x7c == 0:
-                    rs1 = (op >> 7) & 31
-                    if op & 0x1000:
-                        successors[pc] = fallthrough if rs1 else set()
-                    elif rs1 in (1, 5):
-                        successors[pc] = set()
-                    else:
-                        rejected = (pc, ins["source_line"])
-                        break
-                else:
-                    successors[pc] = fallthrough
+            try:
+                successors[ins['pc']] = mark_successors(ins, pcs)
+            except ValueError:
+                rejected = (ins['pc'], ins['source_line'])
+                break
         if rejected:
             pc, assembly = rejected
             unresolved.append({"kind": "CFG_INDIRECT_CONTROL_FLOW_UNRESOLVED",
@@ -158,37 +77,11 @@ def discover_loop_headers(disassembly):
                                             "policy": "function rejected from loop inference"}})
             continue
 
-        for source, targets in successors.items():
-            for target in targets:
-                predecessors[target].add(source)
-        entry = rows[0]["pc"]
-        reachable, stack = set(), [entry]
-        while stack:
-            node = stack.pop()
-            if node in reachable:
-                continue
-            reachable.add(node)
-            stack.extend(successors[node] - reachable)
-        if not reachable:
-            continue
-        dominators = {node: ({node} if node == entry else set(reachable))
-                      for node in reachable}
-        changed = True
-        while changed:
-            changed = False
-            for node in sorted(reachable - {entry}):
-                preds = predecessors[node] & reachable
-                common = set.intersection(*(dominators[pred] for pred in preds)) if preds else set()
-                updated = {node} | common
-                if updated != dominators[node]:
-                    dominators[node] = updated
-                    changed = True
-        for source in sorted(reachable):
-            for target in successors[source]:
-                if target in dominators[source]:
-                    headers.setdefault(target, {"function": function,
-                                                "backedge_sources": []})
-                    headers[target]["backedge_sources"].append(source)
+        successors, predecessors = adjacency(
+            pcs, ((source, target) for source, targets in successors.items() for target in targets))
+        for loop in natural_loops(rows[0]['pc'], pcs, successors, predecessors):
+            headers[loop['header']] = {'function': function,
+                                       'backedge_sources': loop['latches']}
 
     results = [{"header_pc": _format_pc(pc), "function": data["function"],
                 "backedge_sources": [_format_pc(x) for x in sorted(set(data["backedge_sources"]))],
@@ -256,7 +149,7 @@ def _normalize_header(row):
 
 
 def build_mark_map(*, binary, binary_sha256, headers, barriers, disassembly,
-                   runtime_prefixes=("__", "pthread_", "___")):
+                   runtime_prefixes=("__", "pthread_", "___"), discover_loopheads=True):
     """Build a deterministic candidate map from independently audited inputs."""
     if not re.fullmatch(r"[0-9a-f]{64}", str(binary_sha256)):
         raise ValueError("binary_sha256 must be a lowercase SHA256 hex digest")
@@ -287,7 +180,7 @@ def build_mark_map(*, binary, binary_sha256, headers, barriers, disassembly,
         candidates.append({"type": kind, "pc": _format_pc(pc),
                            "trigger": trigger, "evidence": evidence})
 
-    auto_loop_rows, cfg_unresolved = discover_loop_headers(disassembly)
+    auto_loop_rows, cfg_unresolved = discover_loop_headers(disassembly) if discover_loopheads else ([], [])
     unresolved.extend(cfg_unresolved)
     loop_rows = list(auto_loop_rows)
     if headers:

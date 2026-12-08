@@ -11,7 +11,7 @@ import json
 import re
 from pathlib import Path
 
-from static_mark_map import _parse_disassembly
+from elf_decode import parse_disassembly as _parse_disassembly
 
 
 NM_LINE = re.compile(r"^\s*([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([A-Za-z])\s+(\S+)\s*$")

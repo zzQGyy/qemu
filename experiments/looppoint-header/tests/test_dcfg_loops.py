@@ -76,4 +76,29 @@ class DCFGLoops(unittest.TestCase):
         result=analyze_dcfg(static,runtime([]))
         self.assertTrue(any(set(x['body'])=={'left','right'} for x in result['irreducible_cycles']))
 
+    def test_dynamic_edge_can_complete_a_static_unresolved_loop(self):
+        static=graph([('entry','head'),('head','body'),('head','exit')],{'f':'entry'})
+        static['unresolved']=[{'function':'f','kind':'indirect_target_unknown'}]
+        self.assertEqual(analyze_dcfg(static,runtime([]))['loops'],[])
+        result=analyze_dcfg(static,runtime([('body','head','t0',4)]))
+        loop=result['loops'][0]
+        self.assertEqual(loop['body'],['body','head'])
+        self.assertEqual(loop['backedge_count_by_thread'],{'t0':4})
+        self.assertEqual(loop['structure_status'],'UNRESOLVED_TRANSFERS_IN_FUNCTION')
+        self.assertEqual((loop['type'],loop['decision']),('UNKNOWN','KEEP'))
+
+    def test_dynamic_bypass_removes_static_dominance(self):
+        static=graph([('entry','head'),('head','body'),('body','head'),('body','exit')],{'f':'entry'})
+        self.assertEqual(len(analyze_dcfg(static,runtime([]))['loops']),1)
+        result=analyze_dcfg(static,runtime([('entry','body','t0',1)]))
+        self.assertEqual(result['loops'],[])
+        self.assertEqual(result['irreducible_cycles'][0]['entries'],['body','head'])
+
+    def test_duplicate_dynamic_edges_accumulate_counts_not_structure(self):
+        static=graph([('entry','head'),('head','body'),('body','head'),('head','exit')],{'f':'entry'})
+        loop=analyze_dcfg(static,runtime([('body','head','t0',2),('body','head','t0',3)]))['loops'][0]
+        self.assertEqual(loop['latches'],['body'])
+        self.assertEqual(loop['backedge_count_by_thread'],{'t0':5})
+        self.assertEqual(loop['backedge_count_by_context'],{'t0|f@root':5})
+
 if __name__=='__main__':unittest.main()

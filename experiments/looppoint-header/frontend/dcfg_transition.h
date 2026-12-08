@@ -13,4 +13,10 @@ static inline unsigned lp_dcfg_edge_kind(unsigned previous_kind,uint64_t previou
     if(suspended && different_function)return 4;
     return different_function?3:0;
 }
+/* Function-entry roots describe invocations, not ordinary caller returns. */
+static inline bool lp_dcfg_observed_entry(bool have,unsigned previous_kind,
+        uint64_t previous_function,uint64_t function,bool entry_seen)
+{
+    return !have || !entry_seen || (previous_function!=function && previous_kind!=2);
+}
 #endif

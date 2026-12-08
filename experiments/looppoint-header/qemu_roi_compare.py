@@ -33,14 +33,16 @@ def compare_weighted_roi(full_roi_work,metadata,samples):
         'formula':'sum(representative measured effective work × cluster multiplier); do not multiply cluster weight into this sum again'}
 
 
-def compare_workload(root,w):
+def compare_workload(root,w,*,canonical_repetitions=3):
     root=Path(root);meta_path=root/'clusters'/w/'looppoint.json';replay_path=root/'replay'/w/'summary.json'
     meta=json.loads(meta_path.read_text());replay=json.loads(replay_path.read_text())
     if not replay['endpoint_exit_pass']:raise ValueError('fixed endpoints not validated')
     totals=[];identities=[];inputs=[meta_path,replay_path]
-    for i in range(3):
+    if canonical_repetitions<1:raise ValueError("positive canonical repetitions required")
+    for i in range(canonical_repetitions):
         path=root/'canonical'/w/f'rep-{i:03d}/profile/looppoint-regions.jsonl';inputs.append(path)
-        ds=[json.loads(l) for l in path.open() if l.strip()];footers=[d for d in ds if d.get('type')=='complete']
+        with path.open() as stream:ds=[json.loads(l) for l in stream if l.strip()]
+        footers=[d for d in ds if d.get('type')=='complete']
         rs=[d for d in ds if d.get('type')=='region'];total=sum(sum(d['work']) for d in rs)
         if len(footers)!=1 or not footers[0]['roi_end_seen'] or footers[0]['work']!=total:raise ValueError('incomplete full ROI')
         totals.append(total);identities.append(json.loads((path.parent.parent/'identity.json').read_text()))
@@ -54,7 +56,7 @@ def compare_workload(root,w):
         inputs.append(command)
     result=compare_weighted_roi(totals,meta,replay['results']);result['workload']=w
     result['contract']={k:identities[0].get(k) for k in fields}
-    result['independent_full_roi_runs']=3
+    result['independent_full_roi_runs']=canonical_repetitions
     result['sampling_reduction_present']=any(m['multiplier']>1.000001 for m in meta.values())
     result['note']='All representatives currently selected with multiplier1 may cover every region; then this verifies checkpoint segmentation/reassembly, not sampling reduction.'
     result['inputs']={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}

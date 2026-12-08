@@ -11,34 +11,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
-from static_mark_map import _parse_disassembly, LABEL
-
-
-def control(ins, previous=None):
-    op,size=ins['opcode'],ins['size'];target=ins['target_pc'];kind='linear'
-    if size==4:
-        opcode,rd,rs1=op&0x7f,(op>>7)&31,(op>>15)&31
-        if opcode==0x63:kind='branch'
-        elif opcode==0x6f:kind='call' if rd in (1,5) else 'jump'
-        elif opcode==0x67:
-            imm=op>>20;imm=imm-4096 if imm&2048 else imm
-            if rd==0 and rs1 in (1,5) and imm==0:kind='return';target=None
-            else:
-                kind='call' if rd in (1,5) else 'indirect'
-                if previous and previous['pc']+previous['size']==ins['pc'] and previous['opcode']&0x7f==0x17 and (previous['opcode']>>7)&31==rs1:
-                    high=previous['opcode']&0xfffff000;high=high-(1<<32) if high&(1<<31) else high
-                    target=(previous['pc']+high+imm)&~1
-        elif op==0x73:kind='system';target=None
-        elif op==0x00100073:kind='trap';target=None
-    elif size==2:
-        quadrant,funct=op&3,(op>>13)&7
-        if quadrant==1 and funct==5:kind='jump'
-        elif quadrant==1 and funct in (6,7):kind='branch'
-        elif quadrant==2 and funct==4 and op&0x7c==0:
-            rs1=(op>>7)&31
-            if op&0x1000:kind='call' if rs1 else 'trap';target=None
-            else:kind='return' if rs1 in (1,5) else 'indirect';target=None
-    return kind,target
+from elf_decode import parse_disassembly as _parse_disassembly, LABEL, control
 
 
 def build_scfg(disassembly,binary_sha256):

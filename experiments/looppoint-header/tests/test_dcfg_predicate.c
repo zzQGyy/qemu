@@ -1,6 +1,11 @@
 #include <assert.h>
 #include "../frontend/dcfg_predicate.h"
 int main(void) {
+    assert(lp_dcfg_register_number("fp")==8);
+    assert(lp_dcfg_register_number("s0")==8);
+    assert(lp_dcfg_register_number("x8")==8);
+    assert(lp_dcfg_register_number("a7")==17);
+    assert(lp_dcfg_register_number("x32")==-1);
     unsigned left,right;bool eq;int64_t delta;
     assert(lp_poll_branch(0xfe171ee3,4,&left,&right,&eq,&delta));
     assert(left==14 && right==1 && !eq && delta==-4);
