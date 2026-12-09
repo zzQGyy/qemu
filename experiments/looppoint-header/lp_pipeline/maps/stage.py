@@ -1,6 +1,8 @@
 """Stage 4: source and dynamic evidence -> filter/mark maps and boundary inputs."""
-import copy
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from pipeline_resume import profile, stage
+from lp_pipeline.maps.stability import audit_final_mark_profiles
 from lp_pipeline.maps.audit import audit_dynamic_maps
 from lp_pipeline.maps.finalize import finalize_maps, write_outputs
 from lp_pipeline.maps.compose import generate_loop_maps
@@ -34,10 +36,26 @@ def generate_maps(a,ctx):
     # Prepare the existing continuation format, without another apply run.
     shutil.copyfile(output/'filter-ranges.tsv',base/'filter-ranges.tsv')
     dump(prepared_static/'static-mark-map.json',final_marks)
-    boundary_audit=copy.deepcopy(audit)
-    if changed:
-        for record in boundary_audit['mark_audit']:record['status']='UNKNOWN'
-    boundary=build_boundary_inputs(final_marks,boundary_audit,profiles)
+    # Stability is measured after the final filter is frozen, not inherited
+    # from earlier loop-validation runs using the candidate filter.
+    count=a.mark_validation_repetitions
+    final_filter_hash=sha(output/'filter-ranges.tsv')
+    stage(a.root,w,'FINAL_MARK_VALIDATION_RUNNING',tasks=count,filter_sha256=final_filter_hash)
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        mark_profiles=list(pool.map(lambda i:profile(a,w,i,'mark-validation'),range(count)))
+    if sha(output/'filter-ranges.tsv')!=final_filter_hash:raise ValueError('final filter changed during mark verification')
+    boundary_audit=audit_final_mark_profiles(filters,final_marks,mark_profiles,final_filter_hash)
+    dump(a.root/'validation/final-mark-audit.json',boundary_audit)
+    statuses={(r['pc'],r['trigger']):r['status'] for r in boundary_audit['mark_audit']}
+    for record in final_marks['candidates']:
+        record['status']=statuses.get((record['pc'],record['trigger']),'UNKNOWN')
+        record['stability_basis']='FINAL_FILTER_THREE_OR_MORE_INDEPENDENT_RUNS'
+    dump(output/'mark-map.json',final_marks);dump(prepared_static/'static-mark-map.json',final_marks)
+    manifest.update(mark_map_sha256=sha(output/'mark-map.json'),mark_validation_repetitions=count,
+                    mark_validation_filter_sha256=final_filter_hash)
+    dump(output/'manifest.json',manifest)
+    boundary=build_boundary_inputs(final_marks,boundary_audit,mark_profiles)
+    ctx.mark_profiles=mark_profiles
     # Exclude edges targeting removed/filtered ordinary loop marks.
     eligible={r['pc'] for r in final_marks['candidates'] if r['type']=='LOOP_HEAD'}
     boundary['loop_contexts']=[r for r in boundary['loop_contexts'] if r['pc'] in eligible]

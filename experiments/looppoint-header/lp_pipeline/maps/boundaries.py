@@ -65,6 +65,7 @@ def build_boundary_inputs(static_marks, dynamic_audit, profiles):
         "schema_version": 1,
         "binary_sha256": next(iter(hashes)),
         "barrier_pcs": sorted(set(barriers), key=_pc),
+        "loop_header_pcs": sorted({r["pc"] for r in static_marks.get("candidates",[]) if r["type"]=="LOOP_HEAD"}, key=_pc),
         "team_markers": sorted(selected_team, key=lambda x: (_pc(x["pc"]), x["type"])),
         "skipped_team_marks": sorted(skipped_team, key=lambda x: (_pc(x["pc"]), x["type"])),
         "loop_contexts": [edge_contexts[k] for k in sorted(edge_contexts)],
@@ -78,6 +79,7 @@ def write_boundary_inputs(result, output_dir):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
     (output_dir / "boundary-map.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    (output_dir / "eligible-loop-headers.tsv").write_text("".join(pc+"\n" for pc in result["loop_header_pcs"]))
     (output_dir / "stable-map.tsv").write_text("".join(
         f"{row['edge']}\t{row['priority']}\n" for row in result["loop_contexts"]))
     (output_dir / "barrier-markers.txt").write_text("".join(

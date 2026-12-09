@@ -5,6 +5,7 @@
 #include "checkpoint/timer-policy.h"
 #include "cpu_bits.h"
 #include "exec/cpu-common.h"
+#include "accel/tcg/cpu-loop.h"
 #include "hw/core/cpu.h"
 #include "hw/riscv/nemu.h"
 #include "qemu/error-report.h"
@@ -375,7 +376,7 @@ void looppoint_write_marker_snapshot(NEMUState *ns, const char *checkpoint_path,
     g_string_free(json, true);
 }
 
-/* Called with all guest execution stopped: by MTTCG rendezvous or the
+/* Called with all guest execution stopped: by MTTCG exclusive work or the
  * single TCG execution thread itself. The current helper is pre-instruction. */
 static void looppoint_save_pending(NEMUState *ns, int pending,
                                    int cpu_idx, uint64_t icount)
@@ -411,12 +412,35 @@ static void looppoint_save_pending(NEMUState *ns, int pending,
     }
 }
 
+/* MTTCG peers may be halted in WFI and never reach another instruction
+ * helper. QEMU exclusive work stops running peers and also covers idle peers
+ * without injecting a guest interrupt or executing extra guest instructions. */
+typedef struct {
+    NEMUState *ns;
+    int pending;
+    uint64_t icount;
+} LoopPointSaveWork;
+
+static void looppoint_save_exclusive(CPUState *cpu, run_on_cpu_data data)
+{
+    LoopPointSaveWork *work = data.host_ptr;
+    NEMUState *ns = work->ns;
+
+    cpu_disable_ticks();
+    set_global_mtime();
+    looppoint_save_pending(ns, work->pending, cpu->cpu_index, work->icount);
+    g_atomic_int_set(&ns->looppoint_pending, -1);
+    cpu_enable_ticks();
+    check_exit(work->icount);
+    g_free(work);
+}
+
 void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
                                   int cpu_idx, uint64_t icount,
                                   uint32_t opcode)
 {
     gint pending;
-    int my_gen, arrived;
+    bool queue_save = false;
     bool target_missed = false;
 
     if (ns->nemu_args.checkpoint_mode != LoopPointCheckpointing ||
@@ -477,6 +501,7 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
             marker_count = *count;
         }
         if (hit) {
+            queue_save = true;
             g_atomic_int_set(&ns->looppoint_pending, ns->looppoint_next);
             ns->looppoint_resume_pc = pc;
             info_report("LoopPoint boundary region %u global PC 0x%" PRIx64
@@ -521,37 +546,19 @@ void looppoint_checkpoint_observe(NEMUState *ns, uint64_t pc,
         return;
     }
 
-    /* Stop both harts at their next instruction boundary before serializing. */
-    my_gen = g_atomic_int_get(&ns->sync_info.barrier_gen);
-    arrived = g_atomic_int_add(&ns->sync_info.barrier_arrive, 1) + 1;
-    g_assert(arrived <= ns->sync_info.cpus);
-    if (arrived == 1) {
-        cpu_disable_ticks();
-        set_global_mtime();
+    CPUState *cpu = qemu_get_cpu(cpu_idx);
+    if (queue_save) {
+        LoopPointSaveWork *work = g_new0(LoopPointSaveWork, 1);
+        work->ns = ns;
+        work->pending = pending;
+        work->icount = icount;
+        async_safe_run_on_cpu(cpu, looppoint_save_exclusive,
+                              RUN_ON_CPU_HOST_PTR(work));
     }
-    if (arrived == ns->sync_info.cpus) {
-        looppoint_save_pending(ns, pending, cpu_idx, icount);
-        g_atomic_int_set(&ns->looppoint_pending, -1);
-        g_atomic_int_set(&ns->sync_info.barrier_arrive, 0);
-        g_atomic_int_add(&ns->sync_info.barrier_gen, 1);
-        cpu_enable_ticks();
-        check_exit(icount);
-    } else {
-        while (g_atomic_int_get(&ns->sync_info.barrier_gen) == my_gen) {
-            cpu_relax();
-        }
-    }
-
-    if (g_atomic_int_get(&simpoint_checkpoint_exit)) {
-        g_mutex_lock(&ns->looppoint_lock);
-        if (ns->looppoint_error) {
-            error_report("LoopPoint checkpoint pipeline failed: %s",
-                         ns->looppoint_error);
-            g_clear_pointer(&ns->looppoint_error, g_free);
-        }
-        g_mutex_unlock(&ns->looppoint_lock);
-        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
-    }
+    /* The triggering guest instruction has not executed. Leave cpu_exec so
+     * queued exclusive work can serialize the exact pre-instruction state.
+     * Peers observing pending also exit before executing their next instruction. */
+    cpu_loop_exit(cpu);
 }
 
 static void sync_init(NEMUState *ns, gint cpus){

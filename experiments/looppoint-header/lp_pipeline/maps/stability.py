@@ -222,3 +222,19 @@ def choose_boundary(candidates, *, start_work, region_length, max_error=0.01):
         "actual_length": chosen["work"] - start_work,
         "error_percent": (chosen["work"] - target) * 100.0 / region_length,
     }
+
+
+from lp_pipeline.maps.audit import audit_dynamic_maps
+
+def audit_final_mark_profiles(filters, marks, profiles, final_filter_sha256):
+    """Screen at least three independent complete executions under final filters.
+
+    The original sparse census limitations remain explicit; UNKNOWN is never
+    promoted merely because the same PC appears in all executions.
+    """
+    if len(profiles)<3 or any(not p.get('complete') for p in profiles):
+        raise ValueError('three complete final-filter mark profiles required')
+    if any(p.get('active_filter_map_sha256')!=final_filter_sha256 for p in profiles):
+        raise ValueError('final-filter identity changed during mark verification')
+    return audit_dynamic_maps(filters,marks,profiles,region_length=10000000,
+                              max_marker_drift=.03,max_evidence_records=32)

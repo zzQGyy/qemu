@@ -107,7 +107,7 @@ def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
     active=source/'final'/w/'filter-ranges.tsv';shutil.copy2(active,maps/'sync-ranges.tsv')
     marks=load(static/'static-mark-map.json')
     if boundary:
-        for name in ['stable-map.tsv','audit-markers.tsv','barrier-markers.txt']:shutil.copy2(boundary/name,maps/name)
+        for name in ['stable-map.tsv','audit-markers.tsv','barrier-markers.txt','eligible-loop-headers.tsv']:shutil.copy2(boundary/name,maps/name)
     else:
         barriers=sorted({r['pc'] for r in marks['candidates'] if r['type']=='BARRIER_COMPLETE'},key=lambda x:int(x,16))
         (maps/'barrier-markers.txt').write_text(''.join(pc+'\n' for pc in barriers))
@@ -119,7 +119,7 @@ def profile(a,w,rep,phase,boundary=None,extra_plugins=()):
         'boundary-mode=gem5-backedge','tile-work=1000000',f'barrier-markers={maps}/barrier-markers.txt',f'audit-markers={maps}/audit-markers.tsv',
         f'sync-operations={static}/sync-operations.tsv','sync-context-apply=true']
     opts+=bbv_options(mapping,maps/'static-blocks.tsv')
-    if boundary:opts += [f'stable-map={maps}/stable-map.tsv','region-tolerance-pct=3']
+    if boundary:opts += [f'stable-map={maps}/stable-map.tsv',f'eligible-loop-headers={maps}/eligible-loop-headers.tsv','region-tolerance-pct=3']
     command=common(a.qemu,a.tcg)+['-M','nemu','-bios',str(firmware),'-plugin',','.join(opts),'-serial','file:'+str(out/'uart.log')]
     for extra in extra_plugins:command+=['-plugin',extra]
     identity={'binary_sha256':mapping['binary_sha256'],'firmware_sha256':sha(firmware),'qemu':str(a.qemu),'qemu_sha256':sha(a.qemu),
@@ -226,6 +226,11 @@ def complete_from_profiles(a,w,dirs,*,loop_audit=None,stop_after='performance'):
     if review['blocking_findings'] or review['map_modified_by_review'] or (loop_audit is not None and loop_audit['counts']['requires_dynamic_review']):raise ValueError('review blocks checkpoints')
     for p,digest in review['input_sha256'].items():
         if sha(p)!=digest:raise ValueError('reviewed source changed')
+    from lp_pipeline.maps.admission import check_sample_markers
+    admission=check_sample_markers(metadata,load(static/'static-mark-map.json'),
+        (a.prior/'validation'/w/'final'/w/'filter-ranges.tsv').read_text(),
+        load(static/'map-summary.json')['roi_begin'],load(static/'map-summary.json')['roi_end'])
+    dump(a.root/'clusters'/w/'marker-admission.json',admission)
     targets={}
     for record in metadata.values():
         marker=(record.get('warmup') or {}).get('start',record['simulation']['start']);rid=str(record['checkpoint_region'])

@@ -43,10 +43,12 @@ def generate_loop_maps(scfg,classified,marks,base_filter_text):
         else:merged.append((a,b))
     out=copy.deepcopy(marks);out['candidates']=[];rejected=[]
     types={loop['header']:loop['type'] for loop in classified['loops']}
+    filtered_headers={int(loop['header'],16) for loop in classified['loops'] if loop.get('decision')=='FILTER'}
     for row in marks.get('candidates',[]):
         pc=int(row['pc'],16)
-        if row['type']=='LOOP_HEAD' and any(a<=pc<b for a,b in merged):
-            rejected.append({**row,'reason':'confirmed WAIT or filtered synchronization header'});continue
+        if row['type']=='LOOP_HEAD' and (pc in filtered_headers or any(a<=pc<b for a,b in merged)):
+            rejected.append({**row,'reason':'confirmed WAIT or filtered synchronization header',
+                             'reason_code':'FILTERED_LOOP' if pc in filtered_headers else 'FILTERED_HEADER_PC'});continue
         record=copy.deepcopy(row)
         if row['type']=='LOOP_HEAD':record['loop_type']=types.get(row['pc'],'UNKNOWN')
         out['candidates'].append(record)

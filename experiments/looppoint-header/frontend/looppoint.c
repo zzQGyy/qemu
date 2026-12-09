@@ -36,6 +36,10 @@ static FILE *audit_marks_file;
 static char *target_dir, *workload, *loop_marker_path, *excluded_work_pcs_path;
 static char *barrier_markers_path;
 static char *audit_markers_path;
+static char *eligible_loop_headers_path;
+static GHashTable *eligible_loop_headers;
+static bool canonical_loop_mark_allowed(uint64_t pc);
+#include "mark_admission.h"
 static uint64_t interval, app_begin, app_end, marker_begin, marker_end;
 static uint64_t region_tolerance_pct = 3;
 static uint64_t roi_begin, roi_end, tile_work_interval;
@@ -148,6 +152,7 @@ static void on_marker(LPState *s, const LPMarker *m, void *opaque)
     if (gem5_backedge_mode) {
         record_edge_census(s, m);
         if (canonical_mode) {
+            if (!canonical_loop_mark_allowed(m->target_pc)) return;
             LPMarker marker = *m;
             marker.pc = m->target_pc;
             marker.count = lp_count(s, m->target_pc) + 1;
@@ -573,6 +578,12 @@ static bool lookup_excluded(uint64_t pc)
     }
     return false;
 }
+static bool canonical_loop_mark_allowed(uint64_t pc)
+{
+    return lp_loop_mark_admitted(eligible_loop_headers, pc, lookup_excluded(pc),
+                                sync_context_apply && current_sync_context);
+}
+
 static void count_only(uint64_t pc)
 {
     uint64_t *count = g_hash_table_lookup(state->counts, &pc);
@@ -860,6 +871,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         else if (!strcmp(kv[0], "barrier-markers")) barrier_markers_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "audit-markers")) audit_markers_path = g_strdup(kv[1]);
         else if (!strcmp(kv[0], "tile-work") && parse_u64(kv[1], &tile_work_interval)) {}
+        else if (!strcmp(kv[0], "eligible-loop-headers")) eligible_loop_headers_path=g_strdup(kv[1]);
         else if (!strcmp(kv[0], "stable-map")) {stable_map_path=g_strdup(kv[1]); canonical_mode=true;}
         else if (!strcmp(kv[0], "region-tolerance-pct") && parse_u64(kv[1], &region_tolerance_pct)) {}
         else if (!strcmp(kv[0], "loop-headers")) loop_header_path = g_strdup(kv[1]);
@@ -1014,6 +1026,20 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     state->instruction_weighted_bbv=true;
     state->skip_loop_bodies=true;
     if (canonical_mode) {
+        if (!eligible_loop_headers_path) return -1;
+        eligible_loop_headers=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+        gchar *allowed_text=NULL;
+        if (!g_file_get_contents(eligible_loop_headers_path,&allowed_text,NULL,NULL)) return -1;
+        gchar **allowed_lines=g_strsplit(allowed_text,"\n",-1);
+        for(unsigned i=0;allowed_lines[i];i++) {
+            uint64_t pc;
+            if(!allowed_lines[i][0] || allowed_lines[i][0]=='#')continue;
+            if(!parse_u64(allowed_lines[i],&pc) || pc<app_begin || pc>=app_end || lookup_excluded(pc)) {
+                g_strfreev(allowed_lines);g_free(allowed_text);return -1;
+            }
+            uint64_t *key=g_new(uint64_t,1);*key=pc;g_hash_table_add(eligible_loop_headers,key);
+        }
+        g_strfreev(allowed_lines);g_free(allowed_text);
         state->suppress_region_close=true;
         selection_window=g_array_new(false,false,sizeof(WindowInstruction));
         stable_contexts=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
