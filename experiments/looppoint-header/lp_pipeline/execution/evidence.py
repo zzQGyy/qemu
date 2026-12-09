@@ -31,6 +31,8 @@ def write_map_receipt(a,ctx):
               prepared_static/'sync-operations.tsv',a.root/'boundaries'/w/'boundary-map.json',
               a.root/'boundaries'/w/'stable-map.tsv',a.root/'boundaries'/w/'audit-markers.tsv',
               a.root/'boundaries'/w/'barrier-markers.txt',a.root/'boundaries'/w/'eligible-loop-headers.tsv',Path(mapping['binary']),firmware]
+    if (static/'operation-return-candidates.json').is_file():
+        evidence.extend([static/'operation-return-candidates.json',static/'compiler-evidence.json'])
     if a.loop_method=='scfg':evidence.append(prepared_static/'static-blocks.tsv')
     for rep in range(a.validation_repetitions):
         d=a.root/'validate'/w/f'rep-{rep:03d}'

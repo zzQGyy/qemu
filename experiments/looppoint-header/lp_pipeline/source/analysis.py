@@ -154,17 +154,9 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None, *, 
         build_evidence = json.loads(build_manifest_path.read_text())
         if build_evidence["binary_sha256"] != binary_hash:
             raise ValueError("compiler evidence/final ELF hash mismatch")
-        from lp_pipeline.graphs.elf import parse_disassembly as _parse_disassembly
-        parsed = _parse_disassembly(disassembly)
-        operations = {row["symbol"]: row for row in build_evidence["operations"]}
-        returns = []
-        for ins in parsed:
-            if ins["target_name"] in operations and ins["mnemonic"] in {"jal", "call"}:
-                returns.append({"return_pc": hex(ins["pc"] + ins["size"]),
-                    "call_pc": hex(ins["pc"]), "operation": ins["target_name"],
-                    "source": "source-contract+GCC+ELF", "runtime_validation_required": True})
-        barriers = {"binary_sha256": binary_hash, "markers": returns,
-                    "status": "COMPILER_OPERATION_RETURN_CANDIDATES"}
+        from lp_pipeline.source.barrier_returns import discover_barrier_returns
+        barriers = discover_barrier_returns(disassembly, build_evidence['operations'], binary_hash)
+        _write_json(output_dir / "operation-return-candidates.json", barriers)
         _write_json(output_dir / "compiler-evidence.json", build_evidence)
     runtime_summary, block_ranges = derive_runtime_artifacts(
         workload, binary, binary_hash, symbols, disassembly, bbv_source=bbv_source)
@@ -184,6 +176,9 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None, *, 
                                       legacy_ranges=legacy,
                                       source_disassembly=source_disassembly,
                                       source_root=source_dir)
+    if build_evidence:
+        marks['unresolved'].extend({'kind': 'BARRIER_RETURN_UNRESOLVED', 'evidence': row}
+                                   for row in barriers['unresolved'])
     _write_json(output_dir / "static-mark-map.json", marks)
     _write_json(output_dir / "static-filter-candidates.json", filters)
     _write_json(output_dir / "static-filter-map.json", filters)
@@ -218,6 +213,9 @@ def generate_workload(map_dir, source_dir, rules, output_dir, workload=None, *, 
         "loop_headers_discovered_from_elf": sum(row["type"] == "LOOP_HEAD" for row in marks["candidates"]),
         "unresolved_cfg_count": sum(row.get("kind") == "CFG_INDIRECT_CONTROL_FLOW_UNRESOLVED" for row in marks["unresolved"]),
         "rules_sha256": hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest(),
+        "operation_return_candidates": str((output_dir / "operation-return-candidates.json").resolve()) if build_evidence else None,
+        "operation_return_candidates_sha256": sha256(output_dir / "operation-return-candidates.json") if build_evidence else None,
+        "barrier_tail_return_candidate_count": sum(bool(row.get('tail_call_chain')) for row in barriers.get('markers', [])),
         "mark_candidate_count": len(marks["candidates"]),
         "mark_unresolved_count": len(marks["unresolved"]),
         "filter_candidate_count": len(filters["candidates"]),
