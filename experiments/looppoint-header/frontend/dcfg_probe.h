@@ -1,12 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Passive diagnostic state is separate from evidence for polling candidates. */
 #define LP_BOUNDED_PROBES 1
+#define LP_PER_LOOP_ADDRESS_CAP 1
 static uint64_t probe_events,probe_limit=1000000,probe_dropped;
 static uint64_t probe_state_entries,probe_state_limit=16384;
+static uint64_t probe_address_limit=64;
 static bool probe_truncated,probe_only,probe_load_filter,probe_test_filter;
 static const char *probe_limit_reason="none";
 static GHashTable *probe_watched,*probe_load_pcs,*probe_test_pcs;
-typedef struct {uint64_t instructions,reads,stores,tests;} ProbeSummary;
+typedef struct {
+    uint64_t instructions,reads,stores,tests,tracked_addresses,skipped_address_accesses;
+    GHashTable *address_history;
+} ProbeSummary;
 static GArray *probe_summaries;
 
 static bool probe_room(void) {
@@ -29,6 +34,17 @@ static bool probe_budget(void) {
 }
 static ProbeSummary *probe_summary(unsigned id) {
     return probe_summaries&&id&&id<probe_summaries->len?&g_array_index(probe_summaries,ProbeSummary,id):NULL;
+}
+/* Loop address membership has its own finite quota, shared across its threads.
+ * Keep the first N distinct addresses; never grow an overflow-address set. */
+static bool probe_history_admit(unsigned id,uint64_t address) {
+    ProbeSummary *s=probe_summary(id);
+    if(!s)return false;
+    if(s->address_history&&g_hash_table_contains(s->address_history,&address))return true;
+    if(s->tracked_addresses>=probe_address_limit){s->skipped_address_accesses++;return false;}
+    if(!s->address_history)s->address_history=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+    uint64_t *saved=g_new(uint64_t,1);*saved=address;
+    g_hash_table_add(s->address_history,saved);s->tracked_addresses++;return true;
 }
 static bool probe_selected(GHashTable *table,bool enabled,const Insn *x) {
     return x->probe&&(!enabled||GPOINTER_TO_UINT(g_hash_table_lookup(table,&x->pc))==x->probe);
@@ -54,13 +70,13 @@ static void probe_exec(unsigned hart,Thread *t,const Insn *x) {
     if(!probe_room())return;
     uint64_t lv=0,rv=0;
     if((left&&!read_reg(hart,gpr[hart][left],&lv))||(right&&!read_reg(hart,gpr[hart][right],&rv))){missing_regs++;return;}
-    LoadKey key={t->id,x->pc,0,t->probe_episode};LastTest *last=g_hash_table_lookup(probe_tests,&key);
-    if(last&&last->left==lv&&last->right==rv)return;
+    LoadKey key={t->id,x->pc,0,x->probe};LastTest *last=g_hash_table_lookup(probe_tests,&key);
+    if(last&&last->probe_episode==t->probe_episode&&last->left==lv&&last->right==rv)return;
     if(!last){
         if(!probe_state_room())return;
         LoadKey *saved=g_memdup2(&key,sizeof(key));last=g_new0(LastTest,1);g_hash_table_insert(probe_tests,saved,last);
     }
-    last->left=lv;last->right=rv;
+    last->left=lv;last->right=rv;last->probe_episode=t->probe_episode;
     if(!probe_budget())return;
     uint64_t next=lp_probe_taken(relation,lv,rv)?x->pc+offset:x->pc+x->size;
     fprintf(memory_log,"{\"event\":\"PROBE_TEST\",\"seq\":%"PRIu64",\"thread_id\":\"0x%"PRIx64"\",\"probe_id\":%u,\"episode\":%"PRIu64",\"pc\":\"0x%"PRIx64"\",\"left_register\":%u,\"right_register\":%u,\"relation\":%u,\"left_value\":\"0x%"PRIx64"\",\"right_value\":\"0x%"PRIx64"\",\"next_pc\":\"0x%"PRIx64"\",\"continues\":%s}\n",++sequence,t->id,x->probe,t->probe_episode,x->pc,left,right,relation,lv,rv,next,GPOINTER_TO_UINT(g_hash_table_lookup(probe_pcs,&next))==x->probe?"true":"false");
@@ -74,7 +90,7 @@ static void probe_memory(Thread *t,const Insn *x,uint64_t address,uint64_t value
     if(!store&&!probe_selected(probe_load_pcs,probe_load_filter,x))return;
     /* Nonselected stores are summaries only, unless they publish a watched value. */
     if(store&&(!x->probe||(probe_load_filter&&!publication)))return;
-    if(!probe_room())return;
+    if(!probe_room()||!probe_history_admit(x->probe,address))return;
     if(!publication&&!store){
         if(!probe_state_room())return;
         uint64_t *saved=g_new(uint64_t,1);*saved=address;
@@ -82,13 +98,13 @@ static void probe_memory(Thread *t,const Insn *x,uint64_t address,uint64_t value
         publication->probe_watch=true;g_hash_table_insert(probe_watched,saved,publication);
     }
     GHashTable *table=store?probe_stores:probe_reads;
-    LoadKey key={t->id,x->pc,address,t->probe_episode};LastLoad *last=g_hash_table_lookup(table,&key);
-    if(last&&last->value==value)return;
+    LoadKey key={t->id,x->pc,address,x->probe};LastLoad *last=g_hash_table_lookup(table,&key);
+    if(last&&last->probe_episode==t->probe_episode&&last->value==value)return;
     if(!last){
         if(!probe_state_room())return;
         LoadKey *saved=g_memdup2(&key,sizeof(key));last=g_new0(LastLoad,1);g_hash_table_insert(table,saved,last);
     }
-    last->value=value;
+    last->value=value;last->probe_episode=t->probe_episode;
     if(!probe_budget())return;
     bool matched=publication&&publication->probe_seq&&publication->value==value&&publication->size==width;
     fprintf(memory_log,"{\"event\":\"%s\",\"seq\":%"PRIu64",\"thread_id\":\"0x%"PRIx64"\",\"probe_id\":%u,\"episode\":%"PRIu64",\"pc\":\"0x%"PRIx64"\",\"address\":\"0x%"PRIx64"\",\"value\":\"0x%"PRIx64"\",\"size\":%u,\"writer_seq\":%"PRIu64",\"writer_thread_id\":\"0x%"PRIx64"\",\"writer_pc\":\"0x%"PRIx64"\"}\n",store?"PROBE_STORE":"PROBE_READ",++sequence,t->id,x->probe,t->probe_episode,x->pc,address,value,width,matched?publication->probe_seq:0,matched?publication->thread:0,matched?publication->pc:0);

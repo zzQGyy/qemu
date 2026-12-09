@@ -33,6 +33,16 @@ class CollectorCallbacks(unittest.TestCase):
     def test_address_with_both_purposes_has_both_evidence_channels(self): self.run_case('both')
     def test_probe_only_does_not_rebuild_dynamic_graph(self): self.run_case('no-graph')
 
+class PerLoopAddressCap(unittest.TestCase):
+    setUpClass = classmethod(CollectorCallbacks.setUpClass.__func__)
+    tearDownClass = classmethod(CollectorCallbacks.tearDownClass.__func__)
+    run_case = CollectorCallbacks.run_case
+    def test_distinct_history_is_capped_without_global_truncation(self): self.run_case('address-cap')
+    def test_each_loop_has_independent_quota(self): self.run_case('independent-cap')
+    def test_same_address_counts_once_for_each_loop(self): self.run_case('shared-address')
+    def test_threads_share_their_loop_quota(self): self.run_case('thread-shared-cap')
+    def test_repeated_episodes_reuse_state_without_losing_episode_identity(self): self.run_case('episodes')
+
 class StreamingCapture(unittest.TestCase):
     def test_stream_reader_rejects_large_line_before_json_decode(self):
         from lp_pipeline.validation.probe import iter_events
@@ -113,6 +123,22 @@ class ConservativeReceipts(unittest.TestCase):
         self.assertEqual(result['loops'][0]['status'],'NOT_EXECUTED')
         self.assertEqual(result['loops'][0]['dynamic_summary']['instructions'],1000000000)
         self.assertEqual(result['loops'][0]['decision'],'KEEP')
+        self.assertFalse(result['semantic_coverage_complete'])
+
+class AddressLimitedReceipt(unittest.TestCase):
+    def test_address_limit_is_subset_not_capture_failure_or_filter(self):
+        from lp_pipeline.validation.probe import validate_capture
+        request={'loops':[{'probe_id':1,'loop_id':'q','header':'0x100','instruction_pcs':['0x100']}],
+                 'binary_sha256':'a'*64}
+        events=iter([{'event':'PROBE_SUMMARY','seq':1,'probe_id':1,'instructions':100,
+                     'reads':100,'stores':0,'tests':0,'tracked_addresses':2,
+                     'address_limit':2,'skipped_address_accesses':50},
+                     {'event':'COMPLETE','roi_end_seen':True}])
+        result=validate_capture(events,request)
+        self.assertEqual(result['status'],'BOUNDED_HISTORY_KEEP')
+        self.assertEqual(result['loops'][0]['status'],'ADDRESS_LIMITED_KEEP')
+        self.assertEqual(result['loops'][0]['dynamic_summary']['tracked_addresses'],2)
+        self.assertFalse(result['map_generation_allowed'])
         self.assertFalse(result['semantic_coverage_complete'])
 
 if __name__ == '__main__': unittest.main()

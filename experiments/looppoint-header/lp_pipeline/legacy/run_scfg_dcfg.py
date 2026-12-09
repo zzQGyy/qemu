@@ -47,7 +47,7 @@ def run(root,prior,w,rep,stage="dcfg-ir",plugin_name="libdcfg-ir.so",probe_reque
         selection=select_observations(request,text);dump(out/'probe-selection.json',selection)
         load_table=out/'probe-load-pcs.tsv';load_table.write_text(selection_table(selection,'load_pcs'))
         test_table=out/'probe-test-pcs.tsv';test_table.write_text(selection_table(selection,'branch_pcs'))
-        opts+=f",probe-pcs={probe_table},probe-events-limit=1000000,probe-state-limit=16384,probe-load-pcs={load_table},probe-test-pcs={test_table}"
+        opts+=f",probe-pcs={probe_table},probe-events-limit=1000000,probe-state-limit=16384,probe-address-limit=64,probe-load-pcs={load_table},probe-test-pcs={test_table}"
     command=[str(qemu),'-M','nemu','-m','512M','-smp','2','-cpu','rv64,v=false,h=false,smstateen=true,sv48=false,sv57=false','-nographic','-monitor','none','-accel','tcg,thread=single','-bios',str(firmware),'-plugin',opts,'-serial','file:'+str(out/'uart.log')]
     dump(out/'identity.json',{'binary_sha256':scfg['binary_sha256'],'scfg_sha256':sha(root/'scfg'/w/'scfg.json'),'firmware_sha256':sha(firmware),'plugin_sha256':sha(plugin),'qemu_sha256':sha(qemu),'qemu':str(qemu.resolve()),'poll_candidates_sha256':sha(out/'poll-candidates.json'),'argv':image['argv'],'harts':2,'filter_mode':'audit_unfiltered','semantic_classification':'not performed by collector','probe_request_sha256':sha(out/'probe-request.json') if request else None,'probe_request_source':str(Path(probe_request).resolve()) if probe_request else None})
     dump(out/'command.json',command)

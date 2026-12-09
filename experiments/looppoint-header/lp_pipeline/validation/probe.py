@@ -71,7 +71,17 @@ def validate_capture(events,request,*,max_state_entries=200000):
             if pid in summaries:raise ValueError('duplicate probe summary')
             if any(type(event.get(k)) is not int or event[k]<0 for k in ('instructions','reads','stores','tests')):
                 raise ValueError('invalid probe summary')
-            retain();summaries[pid]={k:event[k] for k in ('instructions','reads','stores','tests')};continue
+            summary={k:event[k] for k in ('instructions','reads','stores','tests')}
+            history_fields=('address_limit','tracked_addresses','skipped_address_accesses')
+            if any(k in event for k in history_fields):
+                if any(type(event.get(k)) is not int or event[k]<0 for k in history_fields):
+                    raise ValueError('invalid probe address history summary')
+                if event['address_limit']<1 or event['tracked_addresses']>event['address_limit']:
+                    raise ValueError('probe address history exceeds limit')
+                summary.update({k:event[k] for k in history_fields})
+                summary['history_policy']=event.get('history_policy','first_N_distinct_addresses_per_loop')
+                summary['publication_history_start']=event.get('publication_history_start','first_monitored_read')
+            retain();summaries[pid]=summary;continue
         thread=event.get('thread_id');episode=event.get('episode');key=(pid,thread,episode)
         if not thread or type(episode) is not int or episode<1:raise ValueError('probe identity missing')
         if kind=='PROBE_ENTER':
@@ -101,7 +111,8 @@ def validate_capture(events,request,*,max_state_entries=200000):
     if footer.get('open_probe_episodes',0) or any(g['exit'] is None for g in groups.values()):raise ValueError('open probe episode')
     loops=[]
     for pid,spec in requested.items():
-        status='CAPTURED_FOR_REVIEW' if stats[pid]['episodes'] else 'NOT_EXECUTED'
+        limited=bool(summaries.get(pid,{}).get('skipped_address_accesses',0))
+        status='ADDRESS_LIMITED_KEEP' if limited else 'CAPTURED_FOR_REVIEW' if stats[pid]['episodes'] else 'NOT_EXECUTED'
         loops.append({'probe_id':pid,'loop_id':spec['loop_id'],'header':spec['header'],'function':spec.get('function'),
             'status':status,'decision':'KEEP','semantic_classification':'NOT_ESTABLISHED_BY_PROBE',
             'episodes':stats[pid]['episodes'],'exits':stats[pid]['exits'],'dynamic_summary':summaries.get(pid),
@@ -110,7 +121,9 @@ def validate_capture(events,request,*,max_state_entries=200000):
             'read_observations':stats[pid]['read_observations'],'peer_publication_reads':stats[pid]['peer_publication_reads'],
             'predicate_observations':stats[pid]['predicate_observations'],'own_store_observations':stats[pid]['own_store_observations'],
             'store_pcs':sorted(own_writes[pid]),'next_action':'Apply a supported semantic rule or keep unresolved; this report does not admit FILTER.'})
-    return {'validator_state_entries':state_entries,'status':'PROBE_CAPTURE_PASS','binary_sha256':request['binary_sha256'],'loops':loops,
+    bounded=any(row['status']=='ADDRESS_LIMITED_KEEP' for row in loops)
+    return {'validator_state_entries':state_entries,'status':'BOUNDED_HISTORY_KEEP' if bounded else 'PROBE_CAPTURE_PASS','binary_sha256':request['binary_sha256'],'loops':loops,
         'map_generation_allowed':False,'semantic_coverage_complete':False,
-        'limits':['Peer publication/read correlation does not prove every iteration is synchronization.',
+        'limits':['Addresses beyond each loop history quota are not monitored; missing evidence stays KEEP.',
+                  'Peer publication/read correlation does not prove every iteration is synchronization.',
                   'No successful task or application-output equivalence is inferred from diagnostic events.']}

@@ -85,6 +85,48 @@ int main(int argc,char **argv) {
         assert(g_hash_table_size(observed_pcs)==0);assert(probe_summary(1)->instructions==2);
         assert(probe_state_entries==1);
 #endif
+#ifdef LP_PER_LOOP_ADDRESS_CAP
+    } else if(!strcmp(argv[1],"address-cap")) {
+        probe_address_limit=2;
+        for(unsigned i=0;i<102;i++)memory(0,0,0x900+i*8,&read);
+        ProbeSummary *s=probe_summary(1);
+        assert(s->tracked_addresses==2);assert(s->skipped_address_accesses==100);
+        assert(!probe_truncated);assert(g_hash_table_size(probe_watched)==2);
+        unsigned states=probe_state_entries;memory(0,0,0x900,&read);
+        assert(s->tracked_addresses==2);assert(probe_state_entries==states);
+        thread.pc=write.pc;test_value=3;memory(0,1,0x900,&write);
+        char *text=log_text();assert(strstr(text,"PROBE_WRITE"));g_free(text);
+    } else if(!strcmp(argv[1],"independent-cap")) {
+        g_array_set_size(probe_summaries,3);probe_address_limit=1;
+        memory(0,0,0x900,&read);memory(0,0,0x908,&read);
+        read.probe=2;thread.probe=2;memory(0,0,0x908,&read);memory(0,0,0x910,&read);
+        assert(probe_summary(1)->tracked_addresses==1);assert(probe_summary(2)->tracked_addresses==1);
+        assert(probe_summary(1)->skipped_address_accesses==1);assert(probe_summary(2)->skipped_address_accesses==1);
+        assert(g_hash_table_size(probe_watched)==2);assert(!probe_truncated);
+    } else if(!strcmp(argv[1],"shared-address")) {
+        g_array_set_size(probe_summaries,3);probe_address_limit=1;
+        memory(0,0,0x900,&read);read.probe=2;thread.probe=2;memory(0,0,0x900,&read);
+        assert(probe_summary(1)->tracked_addresses==1);assert(probe_summary(2)->tracked_addresses==1);
+        assert(g_hash_table_size(probe_watched)==1);assert(g_hash_table_size(probe_reads)==2);
+    } else if(!strcmp(argv[1],"thread-shared-cap")) {
+        probe_address_limit=1;memory(0,0,0x900,&read);
+        thread.id=0x22;memory(0,0,0x900,&read);memory(0,0,0x908,&read);
+        assert(probe_summary(1)->tracked_addresses==1);
+        assert(probe_summary(1)->skipped_address_accesses==1);
+        assert(g_hash_table_size(probe_watched)==1);assert(!probe_truncated);
+    } else if(!strcmp(argv[1],"episodes")) {
+        probe_address_limit=1;probe_state_limit=100;
+        probe_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
+        regbuf[0]=g_byte_array_new();gpr[0][6]=(struct qemu_plugin_register *)2;
+        Insn branch={.pc=0x104,.probe=1,.size=4,.op=0x00031063};
+        for(unsigned ep=1;ep<=200;ep++){
+            thread.probe_episode=ep;thread.pc=read.pc;memory(0,0,0x900,&read);
+            probe_exec(0,&thread,&branch);
+        }
+        assert(g_hash_table_size(probe_reads)==1);assert(g_hash_table_size(probe_tests)==1);
+        assert(probe_summary(1)->tracked_addresses==1);assert(!probe_truncated);
+        char *text=log_text();assert(strstr(text,"\"episode\":200"));g_free(text);
+#endif
     } else { return 2; }
     return 0;
 }

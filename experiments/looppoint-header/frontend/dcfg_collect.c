@@ -24,8 +24,8 @@ typedef struct {
 typedef struct {uint64_t thread,src,dst,context;unsigned kind;} Edge;
 typedef struct {uint64_t thread,block;} Visit;
 typedef struct {uint64_t thread,pc,address,episode;} LoadKey;
-typedef struct {uint64_t value;} LastLoad;
-typedef struct {uint64_t left,right;} LastTest;
+typedef struct {uint64_t value,probe_episode;} LastLoad;
+typedef struct {uint64_t left,right,probe_episode;} LastTest;
 typedef struct {uint64_t address,value,thread,pc,seq,probe_seq;unsigned size;bool probe_watch;} Publication;
 static GArray *blocks;
 static GHashTable *instruction_nodes,*observed_pcs,*observed_entries,*entry_functions;
@@ -275,7 +275,7 @@ static void finish(void *unused) {
     while(g_hash_table_iter_next(&iter,&key,&val)){Thread *t=val;if(t->probe)open_probes++;}
     if(probe_summaries)for(guint i=1;i<probe_summaries->len;i++){
         ProbeSummary *s=&g_array_index(probe_summaries,ProbeSummary,i);
-        fprintf(memory_log,"{\"event\":\"PROBE_SUMMARY\",\"seq\":%"PRIu64",\"probe_id\":%u,\"instructions\":%"PRIu64",\"reads\":%"PRIu64",\"stores\":%"PRIu64",\"tests\":%"PRIu64"}\n",++sequence,i,s->instructions,s->reads,s->stores,s->tests);
+        fprintf(memory_log,"{\"event\":\"PROBE_SUMMARY\",\"seq\":%"PRIu64",\"probe_id\":%u,\"instructions\":%"PRIu64",\"reads\":%"PRIu64",\"stores\":%"PRIu64",\"tests\":%"PRIu64",\"address_limit\":%"PRIu64",\"tracked_addresses\":%"PRIu64",\"skipped_address_accesses\":%"PRIu64",\"history_policy\":\"first_N_distinct_addresses_per_loop\",\"publication_history_start\":\"first_monitored_read\"}\n",++sequence,i,s->instructions,s->reads,s->stores,s->tests,probe_address_limit,s->tracked_addresses,s->skipped_address_accesses);
     }
     fprintf(memory_log,"{\"event\":\"COMPLETE\",\"roi_end_seen\":%s,\"missing_registers\":%"PRIu64",\"call_stack_diagnostics\":%"PRIu64",\"probe_dropped_events\":%"PRIu64",\"open_probe_episodes\":%"PRIu64",\"probe_truncated\":%s,\"probe_limit_reason\":\"%s\",\"probe_events\":%"PRIu64",\"probe_state_entries\":%"PRIu64"}\n",complete?"true":"false",missing_regs,stack_errors,probe_dropped,open_probes,probe_truncated?"true":"false",probe_limit_reason,probe_events,probe_state_entries);fclose(memory_log);g_mutex_unlock(&mutex);
 }
@@ -289,6 +289,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
         else if(!strcmp(kv[0],"probe-pcs"))probe_path=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"probe-events-limit"))probe_limit=number(kv[1]);
         else if(!strcmp(kv[0],"probe-state-limit"))probe_state_limit=number(kv[1]);
+        else if(!strcmp(kv[0],"probe-address-limit"))probe_address_limit=number(kv[1]);
         else if(!strcmp(kv[0],"probe-load-pcs"))probe_load_path=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"probe-test-pcs"))probe_test_path=g_strdup(kv[1]);
         else if(!strcmp(kv[0],"probe-only")){if(strcmp(kv[1],"true"))return -1;probe_only=true;}
@@ -296,7 +297,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
         else if(!strcmp(kv[0],"roi-begin"))roi_begin=number(kv[1]);else if(!strcmp(kv[0],"roi-end"))roi_end=number(kv[1]);else return -1;
         g_strfreev(kv);
     }
-    if(!probe_limit||!probe_state_limit||(probe_only&&(!probe_path||poll_path)))return -1;
+    if(!probe_limit||!probe_state_limit||!probe_address_limit||(probe_only&&(!probe_path||poll_path)))return -1;
     if(instruction_mode){if(block_path||!function_path)return -1;block_path=function_path;}
     else if(function_path)return -1;
     if(!block_path||!out_dir||!binary_hash||strlen(binary_hash)!=64||!roi_begin||!roi_end)return -1;

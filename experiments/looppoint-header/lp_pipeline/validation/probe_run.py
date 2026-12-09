@@ -96,6 +96,7 @@ def run(a):
         'selection_sha256':sha(out/'selection.json'),'source_sha256':{str(p):sha(p) for p in source_paths},
         'build_command':command,'case_source':str(case),'mode':'READ_ONLY_BOUNDED_PROBE_ONLY',
         'map_generation_allowed':False,'event_limit':a.event_limit,'state_limit':a.state_limit,
+        'address_limit_per_loop':a.address_limit,'address_history_policy':'first_N_distinct_addresses_per_loop',
         'timeout_seconds':a.timeout,'rss_limit_mib':a.rss_limit_mib,'log_limit_mib':a.log_limit_mib}
     dump(out/'identity.json',identity)
     def one(rep):
@@ -103,7 +104,8 @@ def run(a):
         opts=(f'{plugin},mode=instruction,functions={out}/functions.tsv,out={dest}/profile,'
               f'binary-hash={mapping["binary_sha256"]},roi-begin={mapping["roi_begin"]},roi-end={mapping["roi_end"]},'
               f'probe-only=true,probe-pcs={out}/probe-pcs.tsv,probe-load-pcs={out}/probe-load-pcs.tsv,'
-              f'probe-test-pcs={out}/probe-test-pcs.tsv,probe-events-limit={a.event_limit},probe-state-limit={a.state_limit}')
+              f'probe-test-pcs={out}/probe-test-pcs.tsv,probe-events-limit={a.event_limit},probe-state-limit={a.state_limit},'
+              f'probe-address-limit={a.address_limit}')
         command=common(a.qemu.resolve(),a.tcg)+['-M','nemu','-bios',image['firmware'],'-plugin',opts,'-serial','file:'+str(dest/'uart.log')]
         process=run_command(command,dest,timeout=a.timeout,rss_limit_bytes=a.rss_limit_mib*2**20,log_limit_bytes=a.log_limit_mib*2**20)
         result={'rep':rep,'process':process,'decision':'KEEP','map_generation_allowed':False,
@@ -134,7 +136,8 @@ def run(a):
     dump(out/'status.json',{'stage':'RUNNING','tasks':a.repetitions,'identity':str(out/'identity.json')})
     with ThreadPoolExecutor(max_workers=a.repetitions) as pool: results=list(pool.map(one,range(a.repetitions)))
     success=all(r['status']=='PROBE_CAPTURE_PASS' for r in results)
-    result={'status':'PROBE_CAPTURE_PASS' if success else 'REQUIRES_REVIEW_KEEP','results':results,
+    bounded=all(r['status'] in ('PROBE_CAPTURE_PASS','BOUNDED_HISTORY_KEEP') for r in results)
+    result={'status':'PROBE_CAPTURE_PASS' if success else 'BOUNDED_HISTORY_KEEP' if bounded else 'REQUIRES_REVIEW_KEEP','results':results,
             'map_generation_allowed':False,'semantic_coverage_complete':False}
     dump(out/'summary.json',result);dump(out/'status.json',{'stage':result['status'],'tasks':a.repetitions})
     return result
@@ -146,12 +149,13 @@ def main():
     p.add_argument('--out',type=Path,required=True);p.add_argument('--qemu',type=Path,required=True)
     p.add_argument('--request',type=Path);p.add_argument('--tcg',choices=['single','multi'],default='single')
     p.add_argument('--repetitions',type=int,default=2);p.add_argument('--event-limit',type=int,default=20000)
+    p.add_argument('--address-limit',type=int,default=64,help='maximum distinct historical addresses per loop, shared by all threads; excess addresses stay KEEP');
     p.add_argument('--state-limit',type=int,default=4096);p.add_argument('--timeout',type=int,default=3600)
     p.add_argument('--rss-limit-mib',type=int,default=2048);p.add_argument('--log-limit-mib',type=int,default=32)
     a=p.parse_args()
-    if any(getattr(a,key)<1 for key in ('repetitions','event_limit','state_limit','timeout','rss_limit_mib','log_limit_mib')):
+    if any(getattr(a,key)<1 for key in ('repetitions','event_limit','state_limit','address_limit','timeout','rss_limit_mib','log_limit_mib')):
         p.error('repetitions and resource limits must be positive')
     result=run(a)
-    if result['status']!='PROBE_CAPTURE_PASS':raise SystemExit(1)
+    if result['status'] not in ('PROBE_CAPTURE_PASS','BOUNDED_HISTORY_KEEP'):raise SystemExit(1)
 
 if __name__=='__main__':main()
