@@ -39,10 +39,15 @@ def run(root,prior,w,rep,stage="dcfg-ir",plugin_name="libdcfg-ir.so",probe_reque
     request=None
     if probe_request:
         from lp_pipeline.validation.probe import prepare_request
+        from lp_pipeline.validation.probe_selection import select_observations,selection_table
         request=json.loads(Path(probe_request).read_text())
         probe_table=out/'probe-pcs.tsv';probe_table.write_text(prepare_request(request,scfg))
         dump(out/'probe-request.json',request)
-        opts+=f",probe-pcs={probe_table},probe-events-limit=1000000"
+        text=subprocess.check_output(['riscv64-linux-gnu-objdump','-d',image['binary']],text=True)
+        selection=select_observations(request,text);dump(out/'probe-selection.json',selection)
+        load_table=out/'probe-load-pcs.tsv';load_table.write_text(selection_table(selection,'load_pcs'))
+        test_table=out/'probe-test-pcs.tsv';test_table.write_text(selection_table(selection,'branch_pcs'))
+        opts+=f",probe-pcs={probe_table},probe-events-limit=1000000,probe-state-limit=16384,probe-load-pcs={load_table},probe-test-pcs={test_table}"
     command=[str(qemu),'-M','nemu','-m','512M','-smp','2','-cpu','rv64,v=false,h=false,smstateen=true,sv48=false,sv57=false','-nographic','-monitor','none','-accel','tcg,thread=single','-bios',str(firmware),'-plugin',opts,'-serial','file:'+str(out/'uart.log')]
     dump(out/'identity.json',{'binary_sha256':scfg['binary_sha256'],'scfg_sha256':sha(root/'scfg'/w/'scfg.json'),'firmware_sha256':sha(firmware),'plugin_sha256':sha(plugin),'qemu_sha256':sha(qemu),'qemu':str(qemu.resolve()),'poll_candidates_sha256':sha(out/'poll-candidates.json'),'argv':image['argv'],'harts':2,'filter_mode':'audit_unfiltered','semantic_classification':'not performed by collector','probe_request_sha256':sha(out/'probe-request.json') if request else None,'probe_request_source':str(Path(probe_request).resolve()) if probe_request else None})
     dump(out/'command.json',command)
@@ -55,10 +60,10 @@ def run(root,prior,w,rep,stage="dcfg-ir",plugin_name="libdcfg-ir.so",probe_reque
     result['semantic_coverage_complete']=False
     result['instruction_count_population']=d.get('instruction_count_semantics','NOT_COLLECTED')
     if request:
-        from lp_pipeline.validation.probe import validate_capture
+        from lp_pipeline.validation.probe import iter_events,validate_capture
         try:
-            with (out/'profile/poll-events.jsonl').open() as stream:events=[json.loads(line) for line in stream]
-            assessment=validate_capture(events,request)
+            with (out/'profile/poll-events.jsonl').open('rb') as stream:
+                assessment=validate_capture(iter_events(stream),request)
             dump(out/'probe-validation.json',assessment)
             result['probe_capture_status']=assessment['status']
         except ValueError as error:
