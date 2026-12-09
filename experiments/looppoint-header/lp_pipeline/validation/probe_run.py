@@ -86,7 +86,7 @@ def run(a):
              '-I'+str(ROOT.parents[1]/'include/plugins'),str(ROOT/'frontend/dcfg_collect.c'),'-o',str(plugin),*flags]
     subprocess.run(command,check=True)
     source_paths = [ROOT/'frontend/dcfg_collect.c',ROOT/'frontend/dcfg_probe.h',
-                    ROOT/'frontend/dcfg_predicate.h',ROOT/'frontend/dcfg_transition.h',
+                    ROOT/'frontend/dcfg_predicate.h',ROOT/'frontend/dcfg_transition.h',ROOT/'frontend/dcfg_probe_history.h',
                     Path(__file__), ROOT/'lp_pipeline/validation/probe.py',
                     ROOT/'lp_pipeline/validation/probe_selection.py',ROOT/'lp_pipeline/graphs/elf.py']
     identity = {'workload':w,'tcg':a.tcg,'harts':2,'binary_sha256':mapping['binary_sha256'],
@@ -96,7 +96,7 @@ def run(a):
         'selection_sha256':sha(out/'selection.json'),'source_sha256':{str(p):sha(p) for p in source_paths},
         'build_command':command,'case_source':str(case),'mode':'READ_ONLY_BOUNDED_PROBE_ONLY',
         'map_generation_allowed':False,'event_limit':a.event_limit,'state_limit':a.state_limit,
-        'address_limit_per_loop':a.address_limit,'address_history_policy':'first_N_distinct_addresses_per_loop',
+        'address_limit_per_thread_loop':a.address_limit,'address_history_policy':'lru_per_thread_loop',
         'timeout_seconds':a.timeout,'rss_limit_mib':a.rss_limit_mib,'log_limit_mib':a.log_limit_mib}
     dump(out/'identity.json',identity)
     def one(rep):
@@ -110,12 +110,13 @@ def run(a):
         process=run_command(command,dest,timeout=a.timeout,rss_limit_bytes=a.rss_limit_mib*2**20,log_limit_bytes=a.log_limit_mib*2**20)
         result={'rep':rep,'process':process,'decision':'KEEP','map_generation_allowed':False,
                 'semantic_classification':'NOT_ESTABLISHED_BY_PROBE','status':'FAIL'}
-        footer=None;summaries=[]
+        footer=None;summaries=[];histories=[]
         def observed(stream):
             nonlocal footer
-            for event in iter_events(stream,max_events=a.event_limit+65537):
+            for event in iter_events(stream,max_events=a.event_limit+a.state_limit+65537):
                 if event['event']=='COMPLETE': footer=event
                 elif event['event']=='PROBE_SUMMARY': summaries.append(event)
+                elif event['event']=='PROBE_HISTORY': histories.append(event)
                 yield event
         path=dest/'profile/poll-events.jsonl'
         try:
@@ -128,7 +129,7 @@ def run(a):
         except (ValueError,FileNotFoundError) as error:
             result['error']=str(error)
             if footer and footer.get('probe_truncated'):result['status']='TRUNCATED_KEEP'
-        result.update(footer=footer,dynamic_summaries=summaries)
+        result.update(footer=footer,dynamic_summaries=summaries,address_histories=histories)
         if path.exists():result.update(event_file_bytes=path.stat().st_size,event_sha256=sha(path))
         dump(dest/'validation.json',result)
         print(json.dumps({'rep':rep,'status':result['status'],'wall_seconds':process['wall_seconds']},ensure_ascii=False),flush=True)
@@ -149,7 +150,7 @@ def main():
     p.add_argument('--out',type=Path,required=True);p.add_argument('--qemu',type=Path,required=True)
     p.add_argument('--request',type=Path);p.add_argument('--tcg',choices=['single','multi'],default='single')
     p.add_argument('--repetitions',type=int,default=2);p.add_argument('--event-limit',type=int,default=20000)
-    p.add_argument('--address-limit',type=int,default=64,help='maximum distinct historical addresses per loop, shared by all threads; excess addresses stay KEEP');
+    p.add_argument('--address-limit',type=int,default=64,help='maximum recent addresses separately for each guest thread and loop; new addresses evict the least recently used');
     p.add_argument('--state-limit',type=int,default=4096);p.add_argument('--timeout',type=int,default=3600)
     p.add_argument('--rss-limit-mib',type=int,default=2048);p.add_argument('--log-limit-mib',type=int,default=32)
     a=p.parse_args()

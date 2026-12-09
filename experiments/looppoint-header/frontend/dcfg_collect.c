@@ -26,7 +26,7 @@ typedef struct {uint64_t thread,block;} Visit;
 typedef struct {uint64_t thread,pc,address,episode;} LoadKey;
 typedef struct {uint64_t value,probe_episode;} LastLoad;
 typedef struct {uint64_t left,right,probe_episode;} LastTest;
-typedef struct {uint64_t address,value,thread,pc,seq,probe_seq;unsigned size;bool probe_watch;} Publication;
+typedef struct {uint64_t address,value,thread,pc,seq,probe_seq,probe_watchers;unsigned size;bool probe_watch;} Publication;
 static GArray *blocks;
 static GHashTable *instruction_nodes,*observed_pcs,*observed_entries,*entry_functions;
 static bool instruction_mode;
@@ -275,8 +275,9 @@ static void finish(void *unused) {
     while(g_hash_table_iter_next(&iter,&key,&val)){Thread *t=val;if(t->probe)open_probes++;}
     if(probe_summaries)for(guint i=1;i<probe_summaries->len;i++){
         ProbeSummary *s=&g_array_index(probe_summaries,ProbeSummary,i);
-        fprintf(memory_log,"{\"event\":\"PROBE_SUMMARY\",\"seq\":%"PRIu64",\"probe_id\":%u,\"instructions\":%"PRIu64",\"reads\":%"PRIu64",\"stores\":%"PRIu64",\"tests\":%"PRIu64",\"address_limit\":%"PRIu64",\"tracked_addresses\":%"PRIu64",\"skipped_address_accesses\":%"PRIu64",\"history_policy\":\"first_N_distinct_addresses_per_loop\",\"publication_history_start\":\"first_monitored_read\"}\n",++sequence,i,s->instructions,s->reads,s->stores,s->tests,probe_address_limit,s->tracked_addresses,s->skipped_address_accesses);
+        fprintf(memory_log,"{\"event\":\"PROBE_SUMMARY\",\"seq\":%"PRIu64",\"probe_id\":%u,\"instructions\":%"PRIu64",\"reads\":%"PRIu64",\"stores\":%"PRIu64",\"tests\":%"PRIu64"}\n",++sequence,i,s->instructions,s->reads,s->stores,s->tests);
     }
+    probe_history_receipts();
     fprintf(memory_log,"{\"event\":\"COMPLETE\",\"roi_end_seen\":%s,\"missing_registers\":%"PRIu64",\"call_stack_diagnostics\":%"PRIu64",\"probe_dropped_events\":%"PRIu64",\"open_probe_episodes\":%"PRIu64",\"probe_truncated\":%s,\"probe_limit_reason\":\"%s\",\"probe_events\":%"PRIu64",\"probe_state_entries\":%"PRIu64"}\n",complete?"true":"false",missing_regs,stack_errors,probe_dropped,open_probes,probe_truncated?"true":"false",probe_limit_reason,probe_events,probe_state_entries);fclose(memory_log);g_mutex_unlock(&mutex);
 }
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t *info,int argc,char **argv) {
@@ -312,6 +313,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,const qemu_info_t
     instruction_counts=g_hash_table_new_full(visit_hash,visit_equal,g_free,g_free);
     probe_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
     probe_reads=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);probe_stores=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);probe_tests=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);
+    probe_histories=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);
     probe_watched=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,g_free);
     probe_load_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
     probe_test_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);

@@ -48,7 +48,7 @@ def prepare_request(request,scfg):
 
 def validate_capture(events,request,*,max_state_entries=200000):
     requested={x['probe_id']:x for x in request['loops']};groups={};publications={};footer=None;seq=0
-    state_entries=0;summaries={}
+    state_entries=0;summaries={};histories={}
     if max_state_entries < 1:raise ValueError('probe validator state limit must be positive')
     def retain():
         nonlocal state_entries
@@ -67,6 +67,21 @@ def validate_capture(events,request,*,max_state_entries=200000):
         if not kind.startswith('PROBE_'):continue
         pid=event.get('probe_id')
         if pid not in requested:raise ValueError('unrequested probe event')
+        if kind=='PROBE_HISTORY':
+            thread=event.get('thread_id');key=(pid,thread)
+            if not isinstance(thread,str) or not thread:raise ValueError('probe history thread missing')
+            if key in histories:raise ValueError('duplicate thread loop history')
+            fields=('address_limit','tracked_addresses','peak_addresses','admissions','evictions')
+            if any(type(event.get(k)) is not int or event[k]<0 for k in fields):
+                raise ValueError('invalid thread loop history counters')
+            if (not event['address_limit'] or not event['tracked_addresses']<=event['peak_addresses']<=event['address_limit']
+                    or event['admissions']!=event['tracked_addresses']+event['evictions']):
+                raise ValueError('thread loop history exceeds limit or has inconsistent evictions')
+            if event.get('history_policy')!='lru_per_thread_loop':raise ValueError('unsupported thread loop history policy')
+            retain();histories[key]={k:event[k] for k in fields}
+            histories[key].update(thread_id=thread,history_policy=event['history_policy'],
+                publication_history_start=event.get('publication_history_start','while_any_subscriber_monitors'))
+            continue
         if kind=='PROBE_SUMMARY':
             if pid in summaries:raise ValueError('duplicate probe summary')
             if any(type(event.get(k)) is not int or event[k]<0 for k in ('instructions','reads','stores','tests')):
@@ -111,19 +126,22 @@ def validate_capture(events,request,*,max_state_entries=200000):
     if footer.get('open_probe_episodes',0) or any(g['exit'] is None for g in groups.values()):raise ValueError('open probe episode')
     loops=[]
     for pid,spec in requested.items():
+        thread_histories=[value for (loop,thread),value in sorted(histories.items()) if loop==pid]
+        evicted=any(h['evictions'] for h in thread_histories)
         limited=bool(summaries.get(pid,{}).get('skipped_address_accesses',0))
-        status='ADDRESS_LIMITED_KEEP' if limited else 'CAPTURED_FOR_REVIEW' if stats[pid]['episodes'] else 'NOT_EXECUTED'
+        status='ADDRESS_HISTORY_EVICTED_KEEP' if evicted else 'ADDRESS_LIMITED_KEEP' if limited else 'CAPTURED_FOR_REVIEW' if stats[pid]['episodes'] else 'NOT_EXECUTED'
         loops.append({'probe_id':pid,'loop_id':spec['loop_id'],'header':spec['header'],'function':spec.get('function'),
             'status':status,'decision':'KEEP','semantic_classification':'NOT_ESTABLISHED_BY_PROBE',
             'episodes':stats[pid]['episodes'],'exits':stats[pid]['exits'],'dynamic_summary':summaries.get(pid),
+            'address_histories':thread_histories,'address_history_scope':'guest_thread_and_loop',
             'distinct_read_addresses':len(set().union(*memory[pid].values())) if memory[pid] else 0,
             'addresses_per_read_pc':{pc:sorted(addresses) for pc,addresses in memory[pid].items()},
             'read_observations':stats[pid]['read_observations'],'peer_publication_reads':stats[pid]['peer_publication_reads'],
             'predicate_observations':stats[pid]['predicate_observations'],'own_store_observations':stats[pid]['own_store_observations'],
             'store_pcs':sorted(own_writes[pid]),'next_action':'Apply a supported semantic rule or keep unresolved; this report does not admit FILTER.'})
-    bounded=any(row['status']=='ADDRESS_LIMITED_KEEP' for row in loops)
+    bounded=any(row['status'] in ('ADDRESS_LIMITED_KEEP','ADDRESS_HISTORY_EVICTED_KEEP') for row in loops)
     return {'validator_state_entries':state_entries,'status':'BOUNDED_HISTORY_KEEP' if bounded else 'PROBE_CAPTURE_PASS','binary_sha256':request['binary_sha256'],'loops':loops,
         'map_generation_allowed':False,'semantic_coverage_complete':False,
-        'limits':['Addresses beyond each loop history quota are not monitored; missing evidence stays KEEP.',
+        'limits':['New addresses replace LRU addresses separately for each guest thread and loop; evicted history is unavailable.',
                   'Peer publication/read correlation does not prove every iteration is synchronization.',
                   'No successful task or application-output equivalence is inferred from diagnostic events.']}

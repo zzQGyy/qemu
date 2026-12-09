@@ -8,10 +8,7 @@ static uint64_t probe_address_limit=64;
 static bool probe_truncated,probe_only,probe_load_filter,probe_test_filter;
 static const char *probe_limit_reason="none";
 static GHashTable *probe_watched,*probe_load_pcs,*probe_test_pcs;
-typedef struct {
-    uint64_t instructions,reads,stores,tests,tracked_addresses,skipped_address_accesses;
-    GHashTable *address_history;
-} ProbeSummary;
+typedef struct {uint64_t instructions,reads,stores,tests;} ProbeSummary;
 static GArray *probe_summaries;
 
 static bool probe_room(void) {
@@ -21,13 +18,14 @@ static bool probe_room(void) {
     }
     return true;
 }
-static bool probe_state_room(void) {
+static bool probe_acquire_states(uint64_t count) {
     if(!probe_room())return false;
-    if(probe_state_entries>=probe_state_limit){
+    if(probe_state_entries>probe_state_limit||count>probe_state_limit-probe_state_entries){
         probe_truncated=true;probe_limit_reason="state_limit";probe_dropped++;return false;
     }
-    probe_state_entries++;return true;
+    probe_state_entries+=count;return true;
 }
+static bool probe_state_room(void) {return probe_acquire_states(1);}
 static bool probe_budget(void) {
     if(!probe_room())return false;
     probe_events++;return true;
@@ -35,17 +33,7 @@ static bool probe_budget(void) {
 static ProbeSummary *probe_summary(unsigned id) {
     return probe_summaries&&id&&id<probe_summaries->len?&g_array_index(probe_summaries,ProbeSummary,id):NULL;
 }
-/* Loop address membership has its own finite quota, shared across its threads.
- * Keep the first N distinct addresses; never grow an overflow-address set. */
-static bool probe_history_admit(unsigned id,uint64_t address) {
-    ProbeSummary *s=probe_summary(id);
-    if(!s)return false;
-    if(s->address_history&&g_hash_table_contains(s->address_history,&address))return true;
-    if(s->tracked_addresses>=probe_address_limit){s->skipped_address_accesses++;return false;}
-    if(!s->address_history)s->address_history=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
-    uint64_t *saved=g_new(uint64_t,1);*saved=address;
-    g_hash_table_add(s->address_history,saved);s->tracked_addresses++;return true;
-}
+#include "dcfg_probe_history.h"
 static bool probe_selected(GHashTable *table,bool enabled,const Insn *x) {
     return x->probe&&(!enabled||GPOINTER_TO_UINT(g_hash_table_lookup(table,&x->pc))==x->probe);
 }
@@ -90,19 +78,16 @@ static void probe_memory(Thread *t,const Insn *x,uint64_t address,uint64_t value
     if(!store&&!probe_selected(probe_load_pcs,probe_load_filter,x))return;
     /* Nonselected stores are summaries only, unless they publish a watched value. */
     if(store&&(!x->probe||(probe_load_filter&&!publication)))return;
-    if(!probe_room()||!probe_history_admit(x->probe,address))return;
-    if(!publication&&!store){
-        if(!probe_state_room())return;
-        uint64_t *saved=g_new(uint64_t,1);*saved=address;
-        publication=g_new0(Publication,1);publication->address=address;
-        publication->probe_watch=true;g_hash_table_insert(probe_watched,saved,publication);
-    }
+    ProbeAddress *slot=probe_admit_address(t,x->probe,address);
+    if(!slot)return;
+    publication=slot->publication;
     GHashTable *table=store?probe_stores:probe_reads;
     LoadKey key={t->id,x->pc,address,x->probe};LastLoad *last=g_hash_table_lookup(table,&key);
     if(last&&last->probe_episode==t->probe_episode&&last->value==value)return;
     if(!last){
         if(!probe_state_room())return;
         LoadKey *saved=g_memdup2(&key,sizeof(key));last=g_new0(LastLoad,1);g_hash_table_insert(table,saved,last);
+        g_ptr_array_add(store?slot->store_keys:slot->read_keys,saved);
     }
     last->value=value;last->probe_episode=t->probe_episode;
     if(!probe_budget())return;

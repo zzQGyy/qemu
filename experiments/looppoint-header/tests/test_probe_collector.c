@@ -25,6 +25,7 @@ static void setup(void) {
     probe_stores=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);
     probe_tests=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);
 #ifdef LP_BOUNDED_PROBES
+    probe_histories=g_hash_table_new_full(load_hash,load_equal,g_free,g_free);
     probe_watched=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,g_free);
     probe_load_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
     probe_test_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
@@ -58,7 +59,7 @@ int main(int argc,char **argv) {
         assert(probe_truncated);assert(!strcmp(probe_limit_reason,"state_limit"));
         assert(probe_state_entries==1);assert(g_hash_table_size(probe_reads)==0);
         for(unsigned i=0;i<100;i++)memory(0,0,0x1000+i*8,&read);
-        assert(probe_state_entries==1);assert(g_hash_table_size(probe_watched)==1);
+        assert(probe_state_entries==1);assert(g_hash_table_size(probe_watched)==0);
     } else if(!strcmp(argv[1],"selection")) {
         probe_load_filter=true;memory(0,0,0x900,&read);
         assert(g_hash_table_size(probe_watched)==0);assert(g_hash_table_size(probe_reads)==0);
@@ -89,31 +90,27 @@ int main(int argc,char **argv) {
     } else if(!strcmp(argv[1],"address-cap")) {
         probe_address_limit=2;
         for(unsigned i=0;i<102;i++)memory(0,0,0x900+i*8,&read);
-        ProbeSummary *s=probe_summary(1);
-        assert(s->tracked_addresses==2);assert(s->skipped_address_accesses==100);
+        ProbeHistory *h=probe_get_history(&thread,1,false);
+        assert(g_hash_table_size(h->addresses)==2&&h->evictions==100);
         assert(!probe_truncated);assert(g_hash_table_size(probe_watched)==2);
-        unsigned states=probe_state_entries;memory(0,0,0x900,&read);
-        assert(s->tracked_addresses==2);assert(probe_state_entries==states);
-        thread.pc=write.pc;test_value=3;memory(0,1,0x900,&write);
-        char *text=log_text();assert(strstr(text,"PROBE_WRITE"));g_free(text);
+        assert(g_hash_table_contains(h->addresses,&(uint64_t){0xc28}));
     } else if(!strcmp(argv[1],"independent-cap")) {
         g_array_set_size(probe_summaries,3);probe_address_limit=1;
         memory(0,0,0x900,&read);memory(0,0,0x908,&read);
         read.probe=2;thread.probe=2;memory(0,0,0x908,&read);memory(0,0,0x910,&read);
-        assert(probe_summary(1)->tracked_addresses==1);assert(probe_summary(2)->tracked_addresses==1);
-        assert(probe_summary(1)->skipped_address_accesses==1);assert(probe_summary(2)->skipped_address_accesses==1);
+        ProbeHistory *a=probe_get_history(&thread,1,false),*b=probe_get_history(&thread,2,false);
+        assert(a!=b&&a->evictions==1&&b->evictions==1);
         assert(g_hash_table_size(probe_watched)==2);assert(!probe_truncated);
     } else if(!strcmp(argv[1],"shared-address")) {
         g_array_set_size(probe_summaries,3);probe_address_limit=1;
         memory(0,0,0x900,&read);read.probe=2;thread.probe=2;memory(0,0,0x900,&read);
-        assert(probe_summary(1)->tracked_addresses==1);assert(probe_summary(2)->tracked_addresses==1);
+        assert(g_hash_table_size(probe_get_history(&thread,1,false)->addresses)==1);
+        assert(g_hash_table_size(probe_get_history(&thread,2,false)->addresses)==1);
         assert(g_hash_table_size(probe_watched)==1);assert(g_hash_table_size(probe_reads)==2);
     } else if(!strcmp(argv[1],"thread-shared-cap")) {
         probe_address_limit=1;memory(0,0,0x900,&read);
         thread.id=0x22;memory(0,0,0x900,&read);memory(0,0,0x908,&read);
-        assert(probe_summary(1)->tracked_addresses==1);
-        assert(probe_summary(1)->skipped_address_accesses==1);
-        assert(g_hash_table_size(probe_watched)==1);assert(!probe_truncated);
+        assert(g_hash_table_size(probe_watched)==2);assert(!probe_truncated);
     } else if(!strcmp(argv[1],"episodes")) {
         probe_address_limit=1;probe_state_limit=100;
         probe_pcs=g_hash_table_new_full(g_int64_hash,g_int64_equal,g_free,NULL);
@@ -124,8 +121,72 @@ int main(int argc,char **argv) {
             probe_exec(0,&thread,&branch);
         }
         assert(g_hash_table_size(probe_reads)==1);assert(g_hash_table_size(probe_tests)==1);
-        assert(probe_summary(1)->tracked_addresses==1);assert(!probe_truncated);
+        assert(g_hash_table_size(probe_get_history(&thread,1,false)->addresses)==1);assert(!probe_truncated);
         char *text=log_text();assert(strstr(text,"\"episode\":200"));g_free(text);
+#endif
+#ifdef LP_THREAD_LOOP_LRU
+    } else if(!strcmp(argv[1],"lru-new")) {
+        probe_address_limit=2;
+        memory(0,0,0x900,&read);memory(0,0,0x908,&read);memory(0,0,0x900,&read);
+        memory(0,0,0x910,&read);
+        ProbeHistory *h=probe_get_history(&thread,1,false);
+        assert(g_hash_table_size(h->addresses)==2);assert(h->evictions==1);
+        assert(g_hash_table_contains(h->addresses,&(uint64_t){0x900}));
+        assert(!g_hash_table_contains(h->addresses,&(uint64_t){0x908}));
+        assert(g_hash_table_contains(h->addresses,&(uint64_t){0x910}));
+        assert(g_hash_table_size(probe_reads)==2);assert(g_hash_table_size(probe_watched)==2);
+        assert(!probe_truncated);
+    } else if(!strcmp(argv[1],"lru-thread")) {
+        probe_address_limit=1;memory(0,0,0x900,&read);
+        Thread other={.id=0x22,.pc=read.pc,.probe=1,.probe_episode=1};current[0]=&other;
+        memory(0,0,0x908,&read);
+        ProbeHistory *a=probe_get_history(&thread,1,false),*b=probe_get_history(&other,1,false);
+        assert(a!=b&&g_hash_table_size(a->addresses)==1&&g_hash_table_size(b->addresses)==1);
+        assert(a->evictions==0&&b->evictions==0);assert(g_hash_table_size(probe_watched)==2);
+        memory(0,0,0x910,&read);
+        assert(a->evictions==0&&b->evictions==1);
+        assert(g_hash_table_contains(a->addresses,&(uint64_t){0x900}));
+    } else if(!strcmp(argv[1],"lru-shared-watch")) {
+        probe_address_limit=1;memory(0,0,0x900,&read);
+        Thread other={.id=0x22,.pc=read.pc,.probe=1,.probe_episode=1};current[0]=&other;
+        memory(0,0,0x900,&read);current[0]=&thread;memory(0,0,0x908,&read);
+        Publication *p=g_hash_table_lookup(probe_watched,&(uint64_t){0x900});assert(p&&p->probe_watchers==1);
+        thread.pc=write.pc;test_value=7;memory(0,1,0x900,&write);
+        assert(p->thread==thread.id&&p->probe_seq);
+        current[0]=&other;memory(0,0,0x900,&read);
+        char *text=log_text();assert(strstr(text,"\"writer_thread_id\":\"0x11\""));g_free(text);
+        memory(0,0,0x910,&read);
+        assert(!g_hash_table_contains(probe_watched,&(uint64_t){0x900}));
+        assert(g_hash_table_size(probe_reads)==2);
+    } else if(!strcmp(argv[1],"lru-reclaim")) {
+        probe_address_limit=2;probe_state_limit=16;probe_limit=20000;
+        for(unsigned i=0;i<5000;i++)memory(0,0,0x1000+i*8,&read);
+        ProbeHistory *h=probe_get_history(&thread,1,false);
+        assert(h->admissions==5000&&h->evictions==4998);assert(g_hash_table_size(h->addresses)==2);
+        assert(g_hash_table_size(probe_reads)==2&&g_hash_table_size(probe_watched)==2);
+        assert(probe_state_entries<=16&&!probe_truncated);
+    } else if(!strcmp(argv[1],"lru-store-reclaim")) {
+        probe_address_limit=2;probe_state_limit=16;probe_limit=20000;write.probe=1;
+        for(unsigned i=0;i<5000;i++){
+            uint64_t address=0x1000+i*8;thread.pc=read.pc;memory(0,0,address,&read);
+            thread.pc=write.pc;test_value=i;memory(0,1,address,&write);
+        }
+        assert(g_hash_table_size(probe_reads)==2&&g_hash_table_size(probe_stores)==2);
+        assert(g_hash_table_size(probe_watched)==2&&probe_state_entries<=16&&!probe_truncated);
+    } else if(!strcmp(argv[1],"lru-hart-migration")) {
+        probe_address_limit=1;memory(0,0,0x900,&read);
+        current[0]=NULL;current[1]=&thread;memory(1,0,0x908,&read);
+        assert(g_hash_table_size(probe_histories)==1);
+        ProbeHistory *h=probe_get_history(&thread,1,false);
+        assert(h->evictions==1&&g_hash_table_size(h->addresses)==1);
+        assert(g_hash_table_contains(h->addresses,&(uint64_t){0x908}));
+    } else if(!strcmp(argv[1],"lru-gap")) {
+        probe_address_limit=1;memory(0,0,0x900,&read);thread.pc=write.pc;test_value=1;memory(0,1,0x900,&write);
+        thread.pc=read.pc;memory(0,0,0x908,&read);assert(!g_hash_table_contains(probe_watched,&(uint64_t){0x900}));
+        thread.pc=write.pc;test_value=2;memory(0,1,0x900,&write);
+        thread.pc=read.pc;memory(0,0,0x900,&read);
+        Publication *p=g_hash_table_lookup(probe_watched,&(uint64_t){0x900});
+        assert(p&&p->probe_seq==0);assert(!probe_truncated);
 #endif
     } else { return 2; }
     return 0;

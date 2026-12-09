@@ -40,7 +40,7 @@ class PerLoopAddressCap(unittest.TestCase):
     def test_distinct_history_is_capped_without_global_truncation(self): self.run_case('address-cap')
     def test_each_loop_has_independent_quota(self): self.run_case('independent-cap')
     def test_same_address_counts_once_for_each_loop(self): self.run_case('shared-address')
-    def test_threads_share_their_loop_quota(self): self.run_case('thread-shared-cap')
+    def test_threads_have_separate_loop_quotas(self): self.run_case('thread-shared-cap')
     def test_repeated_episodes_reuse_state_without_losing_episode_identity(self): self.run_case('episodes')
 
 class StreamingCapture(unittest.TestCase):
@@ -140,5 +140,52 @@ class AddressLimitedReceipt(unittest.TestCase):
         self.assertEqual(result['loops'][0]['dynamic_summary']['tracked_addresses'],2)
         self.assertFalse(result['map_generation_allowed'])
         self.assertFalse(result['semantic_coverage_complete'])
+
+class ThreadLocalLRU(unittest.TestCase):
+    setUpClass = classmethod(CollectorCallbacks.setUpClass.__func__)
+    tearDownClass = classmethod(CollectorCallbacks.tearDownClass.__func__)
+    run_case = CollectorCallbacks.run_case
+    def test_new_address_evicts_least_recently_used(self):self.run_case('lru-new')
+    def test_threads_have_independent_loop_quotas(self):self.run_case('lru-thread')
+    def test_eviction_cannot_cancel_other_threads_watch(self):self.run_case('lru-shared-watch')
+    def test_long_address_stream_reclaims_old_observation_state(self):self.run_case('lru-reclaim')
+    def test_evicted_history_does_not_invent_writes_during_gap(self):self.run_case('lru-gap')
+    def test_eviction_reclaims_store_and_read_state(self):self.run_case('lru-store-reclaim')
+    def test_hart_migration_does_not_create_another_thread_quota(self):self.run_case('lru-hart-migration')
+
+class ThreadHistoryReceipts(unittest.TestCase):
+    def test_two_thread_histories_have_independent_limits(self):
+        from lp_pipeline.validation.probe import validate_capture
+        request={'loops':[{'probe_id':1,'loop_id':'q','header':'0x100','instruction_pcs':['0x100']}],
+                 'binary_sha256':'a'*64}
+        history={'event':'PROBE_HISTORY','probe_id':1,'history_policy':'lru_per_thread_loop',
+                 'address_limit':1,'tracked_addresses':1,'peak_addresses':1,'admissions':3,'evictions':2}
+        events=iter([{**history,'seq':1,'thread_id':'a'}, {**history,'seq':2,'thread_id':'b'},
+                     {'event':'PROBE_SUMMARY','seq':3,'probe_id':1,'instructions':100,'reads':6,'stores':0,'tests':0},
+                     {'event':'COMPLETE','roi_end_seen':True}])
+        result=validate_capture(events,request)
+        self.assertEqual(result['status'],'BOUNDED_HISTORY_KEEP')
+        histories=result['loops'][0]['address_histories']
+        self.assertEqual(len(histories),2)
+        self.assertEqual({r['thread_id'] for r in histories},{'a','b'})
+        self.assertEqual(result['loops'][0]['decision'],'KEEP')
+
+    def test_duplicate_thread_history_is_rejected(self):
+        from lp_pipeline.validation.probe import validate_capture
+        request={'loops':[{'probe_id':1,'loop_id':'q','header':'0x100','instruction_pcs':['0x100']}],
+                 'binary_sha256':'a'*64}
+        h={'event':'PROBE_HISTORY','probe_id':1,'thread_id':'a','history_policy':'lru_per_thread_loop',
+           'address_limit':1,'tracked_addresses':1,'peak_addresses':1,'admissions':1,'evictions':0}
+        with self.assertRaisesRegex(ValueError,'duplicate'):
+            validate_capture(iter([{**h,'seq':1},{**h,'seq':2}]),request)
+
+    def test_thread_history_cannot_exceed_its_own_limit(self):
+        from lp_pipeline.validation.probe import validate_capture
+        request={'loops':[{'probe_id':1,'loop_id':'q','header':'0x100','instruction_pcs':['0x100']}],
+                 'binary_sha256':'a'*64}
+        h={'event':'PROBE_HISTORY','seq':1,'probe_id':1,'thread_id':'a','history_policy':'lru_per_thread_loop',
+           'address_limit':1,'tracked_addresses':2,'peak_addresses':2,'admissions':2,'evictions':0}
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            validate_capture(iter([h]),request)
 
 if __name__ == '__main__': unittest.main()
