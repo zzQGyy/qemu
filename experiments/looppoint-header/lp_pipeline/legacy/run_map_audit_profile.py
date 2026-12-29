@@ -12,8 +12,6 @@ from pathlib import Path
 HERE = ROOT
 BASE = Path("/nfs/home/zhengzhongqiang/WorkL3Prefetch")
 PIPELINE = BASE / "looppoint-experiments/20261118-splash2-riscv-test"
-sys.path.insert(0, str(PIPELINE))
-from splash2_pipeline import qemu_profile_command, workload_specs
 
 
 def sha(path):
@@ -39,6 +37,8 @@ def run_profile(*, workload, static_root, maps_root=None, qemu, plugin, firmware
                 output, tcg="single", interval=10_000_000, tile_work=1_000_000,
                 filter_mode="apply", filter_map=None, canonical_boundary_map=None,
                 region_tolerance_pct=3):
+    sys.path.insert(0, str(PIPELINE))
+    from splash2_pipeline import qemu_profile_command, workload_specs
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"output must be fresh: {output}")

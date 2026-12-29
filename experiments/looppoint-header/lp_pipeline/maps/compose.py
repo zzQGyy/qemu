@@ -29,6 +29,17 @@ def generate_loop_maps(scfg,classified,marks,base_filter_text):
         ranges.append((pc,bounds[pc]))
     wait_proven=set()
     for loop in classified['loops']:
+        if loop.get('decision')=='FILTER_PATH':
+            kind=loop.get('behavior');pc=loop.get('behavior_pc')
+            proof=loop.get('behavior_evidence',[])
+            if (kind not in ('COND_WAIT','FUTEX_WAIT') or pc not in loop['body_instruction_pcs']
+                    or loop.get('filter_pcs')!=[pc] or len(proof)<2
+                    or not all(r.get('verified') and r.get('calls',0)>0 and r.get('unresolved')==0 and
+                               (r.get('matched_peer_rechecks')==r['calls'] if kind=='COND_WAIT' else
+                                r.get('returns')=={'0':r['calls']}) for r in proof)):
+                raise ValueError('invalid wait path proof')
+            wait_proven.add(int(pc,16))
+            continue
         if loop.get('type')!='WAIT' or loop.get('decision')!='FILTER':continue
         evidence=loop.get('runtime_evidence',{}).get('run_evidence',[])
         if len(evidence)<2 or any(r.get('proven_episodes',0)<1 or
@@ -42,8 +53,8 @@ def generate_loop_maps(scfg,classified,marks,base_filter_text):
         if merged and a<=merged[-1][1]:merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
         else:merged.append((a,b))
     out=copy.deepcopy(marks);out['candidates']=[];rejected=[]
-    types={loop['header']:loop['type'] for loop in classified['loops']}
-    filtered_headers={int(loop['header'],16) for loop in classified['loops'] if loop.get('decision')=='FILTER'}
+    types={loop['header']:loop.get('behavior',loop['type']) for loop in classified['loops']}
+    filtered_headers={int(loop['header'],16) for loop in classified['loops'] if loop.get('decision') in ('FILTER','FILTER_PATH') and loop.get('header') is not None}
     for row in marks.get('candidates',[]):
         pc=int(row['pc'],16)
         if row['type']=='LOOP_HEAD' and (pc in filtered_headers or any(a<=pc<b for a,b in merged)):

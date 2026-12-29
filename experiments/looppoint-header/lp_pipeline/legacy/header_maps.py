@@ -12,8 +12,6 @@ import shutil
 import sys
 
 PIPELINE = Path('/nfs/home/zhengzhongqiang/WorkL3Prefetch/looppoint-experiments/20261118-splash2-riscv-test')
-sys.path.insert(0, str(PIPELINE))
-from splash2_pipeline import parse_nm_symbols, parse_objdump, in_ranges
 
 
 def natural_loops(graph, entry):
@@ -129,6 +127,8 @@ def function_loops(instructions):
 
 
 def make_maps(source, output):
+    sys.path.insert(0, str(PIPELINE))
+    from splash2_pipeline import parse_nm_symbols, parse_objdump, in_ranges
     summary = json.loads((source / 'map-summary.json').read_text())
     binary = Path(summary['binary'])
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()

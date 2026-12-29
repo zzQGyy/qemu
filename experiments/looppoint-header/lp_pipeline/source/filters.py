@@ -90,6 +90,8 @@ def _source_context_lines(text, context):
 
 def source_instruction_candidates(source_disassembly, source_root, source_rules):
     """Map reviewed generated-C line patterns to exact DWARF-attributed PCs."""
+    if not source_rules:
+        return [], []
     root = Path(source_root).resolve()
     compiled = []
     for rule in source_rules:

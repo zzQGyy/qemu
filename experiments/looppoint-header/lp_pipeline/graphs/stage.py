@@ -1,4 +1,4 @@
-"""Stage 2: interchangeable SCFG/DCFG backends -> the same loops.json."""
+"""Stage 1: interchangeable SCFG/DCFG backends -> the same loops.json."""
 from lp_pipeline.graphs.scfg import build_scfg
 from lp_pipeline.graphs.inventory import discover_static, discover_observed
 from lp_pipeline.graphs.elf import verify_capture_code
@@ -23,6 +23,7 @@ def discover_loops(a,ctx):
         capture=load(out/'profile/dcfg.json')
         if capture['binary_sha256']!=mapping['binary_sha256']:raise ValueError('capture ELF hash mismatch')
         verify_capture_code(capture,text);inventory=discover_observed(capture)
+        ctx.observed_edges={(e['src'],e['dst']) for e in capture['edges'] if e['kind'] in ('flow','tail_call')}
     dump(a.root/'discovery/loops.json',inventory)
     ctx.inventory=inventory
     return ctx

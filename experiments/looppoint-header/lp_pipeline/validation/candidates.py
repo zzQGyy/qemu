@@ -10,8 +10,8 @@ from lp_pipeline.graphs.elf import parse_disassembly as _parse_disassembly, COND
 
 LOADS={'ld','lw','lwu','lh','lhu','lb','lbu','c.ld','c.lw','c.ldsp','c.lwsp'}
 JUMPS={'j','c.j'}
-
-
+LR={'lr.'+width+suffix for width in ('w','d') for suffix in ('','.aq','.rl','.aqrl')}
+POLL_LOADS=LOADS|LR
 
 
 def pure_poll_bodies(disassembly, headers, *, parsed_functions=None):
@@ -45,13 +45,14 @@ def pure_poll_bodies(disassembly, headers, *, parsed_functions=None):
                 if pc in nodes:continue
                 nodes.add(pc);stack.extend(pred[pc]-nodes)
         body=[by_pc[x] for x in sorted(nodes)]
-        if len(body)>32 or not any(x['mnemonic'] in LOADS for x in body):continue
-        # First implementation intentionally supports only loads and control:
-        # address arithmetic, atomics, calls, stores and computation stay KEEP.
-        if any(x['mnemonic'] not in LOADS|CONDITIONAL_BRANCHES|JUMPS|{'nop','c.nop'} for x in body):continue
+        if len(body)>32 or not any(x['mnemonic'] in POLL_LOADS for x in body):continue
+        # Only a single read-only LR plus predicate can use the poll evidence path.
+        # RMW/SC are handled separately, never as plain loads.
+        if any(x['mnemonic'] in LR for x in body) and (len(body)!=2 or body[0]['mnemonic'] not in LR):continue
+        if any(x['mnemonic'] not in POLL_LOADS|CONDITIONAL_BRANCHES|JUMPS|{'nop','c.nop'} for x in body):continue
         loads=[];written=set();valid=True
         for ins in body:
-            if ins['mnemonic'] not in LOADS:continue
+            if ins['mnemonic'] not in POLL_LOADS:continue
             operands=ins['operands'].split('#',1)[0]
             match=re.match(r'\s*(\w+)\s*,\s*(-?(?:0x)?[0-9a-fA-F]+)?\((\w+)\)',operands)
             if not match:valid=False;break
@@ -77,7 +78,7 @@ def pure_poll_bodies(disassembly, headers, *, parsed_functions=None):
     return results
 
 
-def discover_machine(inventory, disassembly):
+def discover_machine(inventory, disassembly, *, sync_calls=frozenset()):
     """Use canonical machine loops; no source syntax or IR admission gate."""
     from lp_pipeline.graphs.cfg import adjacency, dominators
     from lp_pipeline.graphs.elf import control
@@ -92,7 +93,7 @@ def discover_machine(inventory, disassembly):
             reason='unsupported_or_unresolved_structure'
         pcs=set(loop['body_instruction_pcs'])
         if not reason and len(pcs)>32:reason='body_exceeds_supported_pure_poll_limit'
-        if not reason and (not pcs or not pcs<=set(instructions)):
+        if not reason and (not pcs or not pcs<=instructions.keys()):
             reason='machine_body_missing_from_ELF'
         if not reason:
             fn=instructions[loop['header_pc']]['function']
@@ -150,10 +151,13 @@ def discover_machine(inventory, disassembly):
             rejected.append({'loop_id':loop['loop_id'],'header_pc':loop['header_pc'],'decision':'KEEP','reason':reason})
             continue
         predicate=tests[0] if len(tests)==1 else {'combine':'all','tests':tests}
-        candidates.append({**candidate,'loop_id':loop['loop_id'],'runtime_loop_id':len(candidates)+1,
+        atomic=any(instructions[p]['mnemonic'] in LR for p in pcs)
+        candidates.append({**candidate,'behavior':'ATOMIC_POLL_WAIT' if atomic else 'PURE_POLL_WAIT','loop_id':loop['loop_id'],'runtime_loop_id':len(candidates)+1,
             'runtime_predicate':predicate,'machine_evidence_version':1,'decision':'KEEP',
             'status':'MACHINE_POLL_CANDIDATE','source_evidence':[]})
-    return {'schema_version':2,'binary_sha256':inventory['binary_sha256'],
+    from lp_pipeline.validation.behavior import behavior_plan
+    plans,sites=behavior_plan(inventory,instructions,candidates,sync_calls=sync_calls)
+    return {'schema_version':3,'behavior_plans':plans,'behavior_sites':sites,'binary_sha256':inventory['binary_sha256'],
         'candidate_backend':'machine_loop_inventory','candidates':candidates,'rejected':rejected,
         'AI_input_used':False,'automatic_filter_map_changed':False,
-        'limitation':'equality polling or independent zero conjunction; all unsupported loops remain KEEP'}
+        'limitation':'rejected refers to pure polling only; other behavior plans are validated separately'}

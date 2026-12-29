@@ -16,20 +16,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 
 HERE=Path(__file__).resolve().parent
-BASE=Path('/nfs/home/zhengzhongqiang/WorkL3Prefetch')
-MIDDLE=BASE/'minjie-playground-looppoint/scripts/checkpoint'
 CPU='rv64,v=false,h=false,smstateen=true,sv48=false,sv57=false'
 LOCK=threading.Lock()
-
-
-
-
-
 
 
 
@@ -206,21 +198,16 @@ def replay(a,w,key,record,rep,meta):
 
 def complete_from_profiles(a,w,dirs,*,loop_audit=None,stop_after='performance'):
     source=a.prior/'validation'/w;static=source/'static-v3'/w
-    sys.path.insert(0,str(MIDDLE));from looppoint_middle import run_middle_stage
-    from single_region_cluster import cluster_single_region
-    reference=dirs[0]/'profile/looppoint-regions.jsonl';rs=[x for x in rows(reference) if x.get('type')=='region'];cluster=a.root/'clusters'/w
-    cluster_receipt=a.root/'clusters'/f'{w}.receipt.json'
-    if cluster_receipt.exists():
-        receipt=load(cluster_receipt)
-        if receipt['source_profile_sha256']!=sha(reference) or any(sha(p)!=digest for p,digest in receipt['outputs'].items()):
-            raise ValueError('cluster evidence changed')
-    else:
-        if len(rs)==1:cluster_single_region(reference,cluster,w)
-        else:run_middle_stage(profile_path=reference,output_dir=cluster,simpoint_bin=str(BASE/'simpoint-looppoint-validation/bin/simpoint'),warmup_regions=3)
-        dump(cluster_receipt,{'source_profile_sha256':sha(reference),
-            'outputs':{str(p):sha(p) for p in cluster.iterdir() if p.is_file()}})
-    metadata=load(cluster/'looppoint.json');stage(a.root,w,'CLUSTER_COMPLETE',regions=len(rs),representatives=len(metadata))
-    if stop_after=='regions':return {'workload':w,'status':'REGIONS_CLUSTERED','regions':len(rs),'representatives':len(metadata)}
+    from lp_pipeline.regions.cluster import prepare_cluster
+    reference=dirs[0]/'profile/looppoint-regions.jsonl'
+    cluster=a.root/'clusters'/w
+    request=prepare_cluster(a.root,w,reference,getattr(a,'warmup_regions',3))
+    if request:
+        stage(a.root,w,request['status'],regions=request['regions'])
+        return request
+    count=load(cluster/'looppoint-profile-report.json')['profile_region_count']
+    metadata=load(cluster/'looppoint.json');stage(a.root,w,'CLUSTER_COMPLETE',regions=count,representatives=len(metadata))
+    if stop_after=='regions':return {'workload':w,'status':'REGIONS_CLUSTERED','regions':count,'representatives':len(metadata)}
     # Only a hash-bound prewritten read-only review may admit checkpoint targets.
     review=load(a.root/'reviews'/f'{w}.json')
     if review['blocking_findings'] or review['map_modified_by_review'] or (loop_audit is not None and loop_audit['counts']['requires_dynamic_review']):raise ValueError('review blocks checkpoints')

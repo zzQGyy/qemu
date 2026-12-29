@@ -21,15 +21,11 @@ import time
 HERE=ROOT
 BASE=Path('/nfs/home/zhengzhongqiang/WorkL3Prefetch')
 PIPE=BASE/'looppoint-experiments/20261118-splash2-riscv-test'
-sys.path.insert(0,str(PIPE))
-from splash2_pipeline import workload_specs
 from lp_pipeline.legacy.run_map_audit_profile import run_profile
 from lp_pipeline.validation.profile import summarize_profile
 from lp_pipeline.maps.audit import audit_dynamic_maps
 from lp_pipeline.maps.finalize import finalize_maps, write_outputs
 from lp_pipeline.maps.boundaries import build_boundary_inputs, write_boundary_inputs
-import cluster_profiles
-from lp_pipeline.legacy import checkpoint_pilot as checkpoint_pilot
 QEMU=BASE/'looppoint-experiments/20261118-matrix-openmp-full/build/qemu-system-riscv64'
 LOCK=threading.Lock()
 STATE={}
@@ -218,10 +214,16 @@ def cluster_audited(root,w):
     if len(rows)==1:
         from single_region_cluster import cluster_single_region
         return cluster_single_region(profile_path,root/'clusters'/w,w)
+    sys.path.insert(0,str(PIPE))
+    import cluster_profiles
+    from splash2_pipeline import workload_specs
     return cluster_profiles.cluster_one(next(x for x in workload_specs(2) if x.name==w))
 
 
 def checkpoints(root,workers):
+    sys.path.insert(0,str(PIPE))
+    from splash2_pipeline import workload_specs
+    from lp_pipeline.legacy import checkpoint_pilot
     jobs=[]
     for spec in workload_specs(2):
         meta=load(root/'clusters'/spec.name/'looppoint.json');targets={}
@@ -257,6 +259,9 @@ def checkpoints(root,workers):
 
 
 def main():
+    sys.path.insert(0,str(PIPE))
+    import cluster_profiles
+    from splash2_pipeline import workload_specs
     p=argparse.ArgumentParser();p.add_argument('--root',required=True,type=Path);p.add_argument('--workers',type=int,default=14);p.add_argument('--checkpoint-workers',type=int,default=14);a=p.parse_args()
     root=a.root.resolve();cluster_profiles.PROFILE_ROOT=root/'profiles';cluster_profiles.CLUSTER_ROOT=root/'clusters'
     for x in ['clusters','profiles','maps']:(root/x).mkdir(exist_ok=True)

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "policy_version": "splash2-rv64-four-layer-sync-v2",
-  "description": "Versioned static seeds for known POSIX synchronization implementations; names seed review, while exact ELF ranges and dynamic evidence remain required.",
+  "policy_version": "splash2-rv64-four-layer-sync-v3",
+  "description": "Opt-in SPLASH-2 example only, never loaded implicitly; names seed review, while exact ELF ranges and dynamic evidence remain required.",
   "pure_sync_symbols": [],
   "symbol_rules": [
     {
@@ -41,14 +41,14 @@
     },
     {
       "rule_id": "glibc-low-level-lock-helpers",
-      "pattern": "^(__lll_(lock|unlock|trylock).*)$",
+      "pattern": "^__lll_lock_(wait|wake)(_private)?$",
       "semantic": "PURE_SYNC",
       "required": false,
       "description": "glibc low-level lock helpers"
     },
     {
       "rule_id": "glibc-futex-helpers",
-      "pattern": "^(__futex_.*|futex_.*)$",
+      "pattern": "^__futex_(abstimed_wait_common|abstimed_wait64|abstimed_wait_cancelable64|lock_pi64)$",
       "semantic": "PURE_SYNC",
       "required": false,
       "description": "glibc futex wait/wake helpers"

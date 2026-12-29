@@ -1,8 +1,9 @@
-"""Stage 1: source rules and final ELF -> static filter/mark candidates."""
+"""Prerequisite: source rules and final ELF -> static filter/mark candidates."""
 from pathlib import Path
 import shutil
 from lp_pipeline.context import AnalysisContext
 from lp_pipeline.source.analysis import generate_workload
+from lp_pipeline.source.catalog import save_catalog
 from lp_pipeline.graphs.elf import instruction_tables
 from lp_pipeline.execution.runtime import build_plugins
 from lp_pipeline.files import load, dump, sha
@@ -11,8 +12,8 @@ from pipeline_resume import stage
 def prepare_source(a):
     w=a.workload
     static=a.root/'static'/w
-    stage(a.root,w,'SOURCE_ANALYSIS_RUNNING')
-    generate_workload(None,a.source,load(a.rules),static,workload=w,discover_loopheads=False,bbv_source='tcg-tb' if a.loop_method=='dcfg' else 'static')
+    stage(a.root,w,'SOURCE_ANALYSIS_RUNNING',sync_rules_mode=a.sync_rules_mode)
+    generate_workload(None,a.source,save_catalog(a,static),static,workload=w,discover_loopheads=False,bbv_source='tcg-tb' if a.loop_method=='dcfg' else 'static')
     mapping=load(static/'map-summary.json');image=load(a.image)
     firmware=Path(image['firmware']).resolve()
     if (image['binary_sha256']!=mapping['binary_sha256'] or sha(image['binary'])!=mapping['binary_sha256']
