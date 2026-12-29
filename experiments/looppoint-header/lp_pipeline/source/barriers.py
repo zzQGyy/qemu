@@ -3,15 +3,11 @@
 Evidence uses the generated C actually named by DWARF, not original .C line
 numbers, because m4 expansion changes their layout. No guest code is modified.
 """
-import hashlib
 import json
 import re
 import subprocess
 from pathlib import Path
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+from lp_pipeline.files import sha
 
 
 def audit(binary, source_root, output):

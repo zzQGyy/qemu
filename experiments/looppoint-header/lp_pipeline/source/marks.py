@@ -4,11 +4,9 @@
 This tool emits static candidates only. It does not classify cross-run
 stability and does not treat a lone pthread_join call as team completion.
 """
-import argparse
-import hashlib
 import json
 import re
-from pathlib import Path
+from lp_pipeline.files import sha as sha256
 
 
 # Re-export parser names for existing consumers of static_mark_map.
@@ -19,14 +17,6 @@ from lp_pipeline.graphs.cfg import adjacency, natural_loops
 
 CREATE_NAMES = {"pthread_create", "__pthread_create", "__pthread_create_2_1"}
 JOIN_NAMES = {"pthread_join", "__pthread_join", "___pthread_join"}
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _pc(value, field):

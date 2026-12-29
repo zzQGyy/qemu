@@ -4,15 +4,11 @@
 This is an independent architecture-neutral graph backend. It does not claim
 binary or algorithmic equivalence with Intel's DCFG Kit implementation.
 """
-import argparse
 from collections import Counter, defaultdict
 import hashlib
-import json
-from pathlib import Path
 import re
 
-from lp_pipeline.graphs.cfg import (adjacency, analyze_function, postorder as _postorder,
-                       components as _components, dominators as _idom)
+from lp_pipeline.graphs.cfg import adjacency, analyze_function
 
 FLOW_KINDS={'flow','branch','fallthrough','indirect_flow','call_return'}
 SPECIAL_KINDS={'call','return','tail_call','resume','discontinuity'}

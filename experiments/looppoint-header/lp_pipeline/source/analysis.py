@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
 """Generate fresh static mark/filter candidates for a SPLASH-2 map library."""
-import argparse
 import hashlib
 import json
 import subprocess
 from pathlib import Path
-from lp_pipeline.paths import ROOT
 
 from lp_pipeline.source.barriers import audit as audit_barriers
 from lp_pipeline.graphs.scfg import build_scfg
 from lp_pipeline.source.filters import _parse_symbols, build_static_filter_map
-from lp_pipeline.source.marks import build_mark_map, sha256
-
-HERE = ROOT
-PIPELINE = Path("/nfs/home/zhengzhongqiang/WorkL3Prefetch/looppoint-experiments/20261118-splash2-riscv-test")
+from lp_pipeline.source.marks import build_mark_map
+from lp_pipeline.files import sha as sha256
 
 
 def _load_legacy_ranges(path):

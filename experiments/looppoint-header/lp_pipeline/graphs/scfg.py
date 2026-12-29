@@ -4,7 +4,6 @@
 Branches are decoded from instruction encodings, never symbol-address comments.
 Calls, tail calls, returns and unresolved transfers retain explicit provenance.
 """
-import argparse
 from bisect import bisect_right
 import hashlib
 import json

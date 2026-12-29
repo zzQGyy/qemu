@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Build deterministic, read-only inputs for canonical boundary selection."""
-import argparse
 import json
 from pathlib import Path
 

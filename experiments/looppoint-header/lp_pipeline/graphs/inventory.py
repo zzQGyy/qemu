@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """One machine-PC loop interface for static and observed control-flow graphs."""
-import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
-from pathlib import Path
 import re
 
 from lp_pipeline.graphs.cfg import adjacency, analyze_function

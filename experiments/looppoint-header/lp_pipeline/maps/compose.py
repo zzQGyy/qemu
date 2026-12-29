@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """Compose loop-classified U-mode filters and mark candidates by script only."""
-import argparse
 import copy
-import hashlib
-import json
-from pathlib import Path
 
 
 def generate_loop_maps(scfg,classified,marks,base_filter_text):

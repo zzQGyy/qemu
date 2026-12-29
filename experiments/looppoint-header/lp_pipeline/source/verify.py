@@ -7,8 +7,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from lp_pipeline.source.marks import sha256
-from lp_pipeline.source.filters import _parse_symbols
+from lp_pipeline.files import sha as sha256
 from lp_pipeline.graphs.elf import parse_disassembly as _parse_disassembly
 
 

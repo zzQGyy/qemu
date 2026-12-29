@@ -4,27 +4,14 @@
 Variation requests evidence, never grants FILTER. Static poll admission is not
 used to choose which loops are inventoried or compared.
 """
-import argparse
 from collections import Counter,defaultdict
-import hashlib
 from itertools import combinations
 import json
 import subprocess
 import re
 from pathlib import Path
+from lp_pipeline.files import sha
 from lp_pipeline.graphs.dcfg import analyze_dcfg,FLOW_KINDS
-
-
-def sha(path):
-    h=hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda:stream.read(1024**2),b''):h.update(chunk)
-    return h.hexdigest()
-
-
-def dump(path,value):
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(value,indent=2)+'\n')
 
 
 def _counts(scfg,run,allow_visit_proxy):

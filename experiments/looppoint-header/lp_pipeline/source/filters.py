@@ -5,9 +5,7 @@ Symbol names are only accepted when present in the versioned rule catalog.
 Legacy exclusions remain KEEP until separately reviewed and dynamically
 validated. This module never consumes AI output.
 """
-import argparse
 import hashlib
-import json
 import re
 from pathlib import Path
 

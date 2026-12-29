@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 """Compare static mark/filter candidates with hash-bound dynamic evidence."""
-import argparse
-import json
-import math
-from pathlib import Path
 
 
 def _pc(value):

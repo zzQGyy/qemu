@@ -3,7 +3,6 @@
 The emitted statuses are empirical screening results, not proofs of task or
 performance equivalence.
 """
-from collections import defaultdict
 from itertools import combinations
 import math
 

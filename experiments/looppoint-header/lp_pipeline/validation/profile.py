@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
 """Normalize QEMU plugin sidecars into the dynamic map-audit schema."""
-import argparse
-import hashlib
 import json
 from pathlib import Path
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+from lp_pipeline.files import sha as sha256
 
 
 def _read_jsonl(path):
