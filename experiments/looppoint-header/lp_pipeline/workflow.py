@@ -5,7 +5,6 @@ from lp_pipeline.validation.analysis import analyze_loops
 from lp_pipeline.validation.stage import validate_loops
 from lp_pipeline.maps.stage import generate_maps
 from lp_pipeline.execution.evidence import implementation_identity, write_map_receipt
-from lp_pipeline.execution.stages import continue_pipeline
 from lp_pipeline.files import dump
 
 
